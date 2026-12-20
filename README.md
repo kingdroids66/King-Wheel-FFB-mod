@@ -1,4 +1,7 @@
-# WheelFFB (v2.11.0)
+![WheelFFB v3.1.0 Banner](WheelFFB-v3.1.0-banner.jpg)
+
+
+# WheelFFB (v3.1.0)
 
 Universal DirectInput steering wheel, multi-device pedal/H-shifter, physics Force Feedback, realistic clutch/gearbox, dynamic camera (including First-Person cockpit DriveCam with per-vehicle presets), and telemetry HUD mod (`WheelFFB.asi`) for game (`1.0.2.1` on `vodka` / `larp`).
 
@@ -12,8 +15,36 @@ Universal DirectInput steering wheel, multi-device pedal/H-shifter, physics Forc
 - **Interactive Binding + 6-Speed H-Shifter Wizard**: Bind any axis/button (including **analog or button handbrakes** like Moza HBP on Moza R9) or run the step-by-step `R -> 1..6` Shifter Wizard in `F8 -> Device Bindings`.
 - **Map & Pause Menu Isolation**: Automatically detects when the Map or Pause Menu is open and blocks wheel/pedal input from interfering with UI navigation, while holding the wheel steady with light damping and resuming FFB cleanly upon unpausing.
 - **Live Wheel & FFB Toggle**: Toggle **Wheel & FFB Active** in `F8 -> FFB & Steering` to immediately enable or disable wheel steering, pedals, and force feedback in real time without restarting the game.
-- **Controller Coexistence**: Leaves centered steering and right-stick camera look untouched so PlayStation/Xbox controllers still work in-vehicle for looking around, pause map panning, and hotwire minigames, even with secondary USB shifters (e.g. MT-12) plugged in.
-- **Hardware Shift LEDs**: Native Windows HID driver for Logitech `G27`, `G29`, `G923`, and `G Pro` physical RPM shift LEDs (flashes at redline).
+- **Controller Coexistence & No-Wheel Mode**: Uses largest-input-wins steering across both `ioPad` and direct 1:1 steering hooks so USB and Bluetooth PlayStation/Xbox controllers work seamlessly alongside a connected wheel (including on motorcycles and while looking around, panning the Map, or playing minigames), and keeps HUD, camera presets, Zones, and SimHub active even with no wheel connected.
+- **Hardware Shift LEDs**: Native Windows HID / USB serial driver for **Logitech** `G27`, `G29`, `G923`, `G Pro` and **MOZA** `R3`/`R5`/`R9`/`R12`/`R16`/`R21` physical RPM shift LEDs (flashes at redline).
+- **7 Languages Built In**: `Auto` (Windows display language), **English**, **Français**, **Español**, **Deutsch**, **Polski**, **Português**, and **Português (BR)** — switch live in the `F8` Main Menu.
+- **Dedicated Road-Texture Channel, Water/Puddles & Boat FFB**: Separate 3rd periodic sine effect for road grain/offroad/puddles (never drowned out by ABS/engine/shift vibrations), directional puddle splash tug & hydroplane lightness, plus boat wave helm sway, landing slams, and hull chop.
+- **Turn Signals & Hazards**: Bindable `Left Turn Signal`, `Right Turn Signal`, and `Hazard Lights` with auto-cancel after turns and blinking amber arrows on the HUD.
+- **Standout Quality-of-Life & Sim Features**:
+  - **One-Click Pedal Calibration Wizard** (`F8 -> Device Bindings`): release -> floor pedals -> auto-saves min/max range, polarity & deadzone per pedal.
+  - **4 HUD Themes + Compact Pill Mode** (`Obsidian Carbon`, `Vice Neon`, `GT3 Pro`, `Compact Pill`) with live switching.
+  - **0–100 km/h (0–60 mph) & Quarter-Mile (`402 m`) Timer + Trap Speed** plus **Live Drift Score & Combo Counter** (`x1–x4`) with saved personal bests (`best_drift_score`, `best_0_100` in `WheelFFB.ini`).
+  - **Pop & Bang / Backfire Wheel Kick** on high-RPM throttle lift-off and 2-step launch cut (`F8 -> Fun & Assists`).
+  - **One-Button Burnout / Line Lock** & **Headlight Flash-to-Pass** double high-beam burst (`F8 -> Device Bindings`).
+  - **Redline Shift-Light Beep** (`F8 -> Gearbox & Clutch`, warm dual-harmonic GT3 cockpit chime at `>= 88%` RPM).
+  - **Built-in Realistic Cabin Sound FX Synth (`44.1 kHz` `waveOut` mixer)** — Bosch-style asymmetric turn-signal relay tick-tock, GT3 shift chime, dog-ring synchro gear grind, copper starter solenoid clack, handbrake click, and ascending timing gate chimes (no external audio files; toggle & volume in `F8 -> HUD & Speedometer`).
+  - **USB Hot-Reconnect** & manual **`Rescan USB Devices`** — plug in or wake up a sleeping wheel/shifter mid-game without restarting.
+  - **Cockpit Glance (`Look Left / Right / Back`) & Auto Reverse Camera** (`F8 -> Camera` + `Device Bindings`).
+  - **Live FFB Test Tool** (`Left Kick`, `Right Kick`, `Sine Sweep` in `F8 -> FFB & Steering`).
+  - **Sim-Style TC (`1–5`) & ABS**, **Progressive Analog Handbrake Curve**, and **Per-Car Full Driving Presets** (`Transmission`, `Drift Mode`, `Auto-Blip`, `Lock`, `Launch RPM`).
+  - **Draggable & Resizable HUD (`75%–150%`) + Session & Lifetime Stats Card** (`Vmax`, `Peak G`, `0–100`, `1/4 mi`, `Best Drift`, `FFB Clip %`, `Odometer km`) — drag the HUD directly with your mouse while `F8` is open.
+  - **Custom Point-to-Point Drift & Sprint Zones** — drop Gate `A` (Start) and Gate `B` (Finish) anywhere on the map with saved personal bests.
+  - **Flat-Tire / Burst-Tire Pull & Thump** (reads real integrity/burst/missing flags + flashing hollow rim on HUD) and **Rain Puddle Hash** detection.
+  - **Smart Auto-Class FFB Profiles** (`Supercar`, `Sports`, `Sedan`, `SUV`, `Truck`, `Boat`).
+  - **Hill-Hold Assist** (auto-holds brake briefly on slope launches) + bindable **`Cruise +5 / -5`** speed buttons.
+  - **One-Click Diagnostics Exporter** (`F8 -> Export Diagnostics Report` -> `WheelFFB_diag.txt`).
+  - **Wheel D-Pad & Button Menu Navigation** — operate `F8` directly from your rig (`POV`, `B0/Paddles`).
+  - **8 Hardware Presets** — `Logitech DFGT/G29`, `G923`, `Thrustmaster T300`, `Moza R3/R5`, `Moza R9/R12`, `Fanatec CSL DD`, `Simucube/DD15+`, and `Drift Spec`.
+  - **Clean Assetto-Style Drift Mode** (`Off` / `Street` / `Pro` / `Angle King`) — quick-ratio steering, velocity slip-angle counter-steer stabilizer via the direct steering hook, and automatic `75 ms` clutch-kick initiation (no broken `CWheel` friction hacks or auto-handbrake).
+  - **Directional Crash / Curb-Slam Kick** & **Simulated Tire Temps / Heat-Fade** (blue cold → green optimal → amber hot → red overheated, hollow flashing red for flat/burst tires).
+  - **Shareable Setup Codes** (`WFFB1:...` via `WheelFFB_setup.txt`), **25 Hz CSV Telemetry Logger** (`WheelFFB_telemetry.csv`), and **Opt-In GitHub Update Check** (`F8 -> Check for Updates`).
+  - **SimHub UDP Telemetry Exporter** (`F8 -> HUD & Speedometer`): native 324-byte Forza Horizon 5 "Data Out" stream (`127.0.0.1:9999` default, ~62.5 Hz) for ShakeIt Wind, Bass Shakers, and external dashboards — uses real computed lateral slip ratio & slip angle and silences cleanly when paused/on-foot.
+  - **FFB Smoothing, Manual Ignition & Dynamic Keyboard Hook**: temporal low-pass FFB smoothing (`0–95%`), **Manual Ignition Only** + **Keep Engine On Exit** toggles, **Clear All Bindings**, **D-Pad / POV Button Binding**, **Gamepad Auto-Filter**, **Auto Reverse Toggle** bind, and **dynamic `WH_KEYBOARD_LL` hook** (active only while `F8` is open).
 
 ### Physics-Based Force Feedback
 - **Progressive Steering-Rack & Drift Counter-Steer**: Speed-weighted self-centering, front-axle lateral slip & load transfer (including trail-braking front bite), understeer washout lightening, and smooth slip-angle counter-steer during drifts.
@@ -24,7 +55,7 @@ Universal DirectInput steering wheel, multi-device pedal/H-shifter, physics Forc
   - Hard-braking ABS / front-lockup pulse
   - Gear-grind clunk, pre-stall lugging shudder, and starter crank pulse
   - Dirt / gravel / water surface texture (smooth asphalt stays calm)
-- **FFB Polarity Toggle & 4 Presets**: `Real Sim`, `Balanced`, `Light`, and `Direct Drive` (`0%` Min Force).
+- **FFB Polarity Toggle, Smoothing & 8 Presets**: Instant polarity invert, single-stage `dt`-aware **FFB Smoothing** (`0–95%`, default `55%`), and 8 wheel-specific presets (`Logitech DFGT/G29`, `G923`, `Thrustmaster T300`, `Moza R3/R5`, `Moza R9/R12`, `Fanatec CSL DD`, `Simucube/DD15+`, and `Drift Spec`).
 - **High-Speed Understeer Unlock**: Bypasses GTA's high-speed steering curve & boosts high-speed turn-in authority cleanly.
 
 ### Realistic Gearbox, Clutch & Pedals
@@ -47,48 +78,13 @@ Universal DirectInput steering wheel, multi-device pedal/H-shifter, physics Forc
   - `Chase Follow`
   - `Drift + Apex`
   - `First Person` (dynamic cockpit DriveCam with auto-centering on vehicle entry, look-ahead, drift slip yaw, G-force roll/surge, dynamic speed FOV, binoculars/zoom compatibility, and `Seat Fore/Aft`, `Seat Height`, and `Dynamic FOV` sliders)
-  
-### Camera & Seat Hotkeys *(Keep NumLock ON)*
-
-All camera and cockpit hotkeys use the Numpad so they don't collide with Vodka's built-in `Alt` / `Ctrl + Alt` vehicle modifiers or `F7` camera toggle:
-
-| Action | Key | Notes |
-| :--- | :--- | :--- |
-| **Toggle First / Third Person** | `Numpad 5` | Works seamlessly **both on foot and in-car**; stays synced with `F8` & `F7` |
-| **Seat Up / Down** | `Numpad 8` / `Numpad 2` | Smoothly adjusts cockpit height; auto-saves per vehicle model |
-| **Seat Forward / Back** | `Numpad 6` / `Numpad 4` | Smoothly adjusts cockpit fore/aft; auto-saves per vehicle model |
-| **FOV Narrow / Widen / Reset** | `Numpad -` / `Numpad +` / `Numpad *` | Per-vehicle cockpit Base FOV (`60%–160%`); `Numpad *` resets current car |
-
-*Tip: You can also bind a physical **Center View** button on your steering wheel under `F8 > Device Bindings` to snap your cockpit or chase camera straight ahead at any time.*
-
----
-
-### Highlights in v2.11.0
-- **Cohesive First-Person & Per-Car Presets:** Enter any car in First Person and your view automatically aligns forward through the windshield while smoothly gliding to that vehicle model's saved FOV and seat position.
-- **Controller & Wheel Coexistence:** Leave `WheelFFB.asi` installed even when playing on an Xbox/PlayStation controller—standard gamepads are ignored by DirectInput (no phantom reverse/pedals), while the HUD, camera presets, and SimHub telemetry keep working. Plugging in your wheel mid-game? Hit **`F8 > Device Bindings > Rescan Devices`**.
-- **Realistic Ignition & Engine Persistence:** Bind **Engine Start / Stop** (including G923 D-Pad directions), enable **Manual Ignition Only** so pedals don't auto-start a stalled/off engine, and toggle **Keep Engine On Exit** to leave your car idling when you step out.
-- **Map & Pause Isolation:** Opening the Map or Pause Menu isolates wheel/pedal input and parks the wheel with steady damping so you can navigate menus freely on a controller without losing your steering angle.
-- **Direct Drive FFB Smoothing & Logitech Shift LEDs:** Includes a live **FFB Smoothing** filter (`F8 > FFB & Steering`) tuned for Direct Drive bases alongside native HID RPM shift LEDs for Logitech G27/G29/G923/G Pro wheels.
-
----
-
-### Native SimHub Setup (Wind, Bass Shakers & Dashes)
-`WheelFFB` streams native 324-byte **Forza Horizon 5 "Data Out"** UDP telemetry at ~62.5 Hz—no custom SimHub plugin needed:
-1. Open **SimHub** and select **Forza Horizon 5** as the active game.
-2. In SimHub's **Game Config**, confirm the UDP Telemetry Port matches `WheelFFB` (default **`9999`**; configurable live under **`F8 > Camera & HUD > SimHub UDP Port`**).
-3. Effects automatically quiet down when you exit a vehicle, stall the engine, or pause the game.
-=======
-- **Per-Vehicle First-Person Camera Presets**: Automatically recognizes each vehicle model you enter and smoothly glides to your saved cockpit **FOV**, **Seat Fore/Aft**, and **Seat Height** (`WheelFFB.ini`). Adjust on the fly while seated (auto-saves per vehicle):
-  
-| Action | Key | Notes |
-| :--- | :--- | :--- |
-| **Toggle First / Third Person** | `Numpad 5` | Works seamlessly **both on foot and in-car**; stays synced with `F8` & `F7` |
-| **Seat Up / Down** | `Numpad 8` / `Numpad 2` | Smoothly adjusts cockpit height; auto-saves per vehicle model |
-| **Seat Forward / Back** | `Numpad 6` / `Numpad 4` | Smoothly adjusts cockpit fore/aft; auto-saves per vehicle model |
-| **FOV Narrow / Widen / Reset** | `Numpad -` / `Numpad +` / `Numpad *` | Per-vehicle cockpit Base FOV (`60%–160%`); `Numpad *` resets current car |
-
-*Tip: You can also bind a physical **Center View** button on your steering wheel under `F8 > Device Bindings` to snap your cockpit or chase camera straight ahead at any time.*
-  - Also adjustable via **F8 -> Camera & HUD** (`FP Base FOV (This Car)`, `FP Seat Fore / Aft`, and `FP Seat Height`), with saved car presets preserved on Reset to Defaults.
+- **Per-Vehicle First-Person Camera Presets**: Automatically recognizes each vehicle model you enter and smoothly glides to your saved cockpit **FOV**, **Seat Fore/Aft**, and **Seat Height** (`WheelFFB.ini`). Adjust on the fly while seated using Vodka-safe Numpad hotkeys *(keep NumLock ON, auto-saves per vehicle)*:
+  - **`Numpad 5`**: Toggle First-Person camera (works **in-car and on-foot**)
+  - **`Numpad -` / `Numpad +`**: Narrow / widen FOV
+  - **`Numpad 8` / `Numpad 2`**: Raise / lower seat height
+  - **`Numpad 6` / `Numpad 4`**: Move seat forward / back
+  - **`Numpad *`**: Reset current vehicle's FOV and seat position to defaults
+  - Also adjustable via **F8 -> Camera** (`FP Base FOV (This Car)`, `FP Seat Fore / Aft`, and `FP Seat Height`), with saved car presets preserved on Reset to Defaults.
 - **GTA-Style `F8` Menu**: Compact double-buffered side panel (`Up/Down` navigate, `Left/Right` adjust, `Enter` select, `Backspace/Esc` back, `Del` clear binding/reset car preset) with `WH_KEYBOARD_LL` game-key locking while open.
 - **Bottom-Right Sim HUD**: Gear indicator, `KM/H` / `MPH` speedometer, segmented RPM bar with shift-light flash (`>= 88%`), `CRU`/`LIM` status, **Pedal & FFB clipping bars**, **4-corner Tire Grip/Slip indicators**, and live **G-Force ball**.
 
@@ -96,10 +92,11 @@ All camera and cockpit hotkeys use the Numpad so they don't collide with Vodka's
 
 ## Installation
 
-1. Download **`WheelFFB-v2.9.0.zip`** from Releases.
+1. Download **`WheelFFB-v3.1.0.zip`** from Releases.
 2. Extract **`WheelFFB.asi`** and **`WheelFFB.ini`** into your runner's `mods\` folder (e.g. `vodka_bin\mods\`).
 3. Ensure `LARP_NO_MODS=0` (and `LARP_VEHICLE_AUTO_CENTER=auto` for Chase/Drift Apex camera) in your launcher `.cmd`.
 4. Press **`F8`** in-game to open the settings menu, bind your wheel/pedals/shifter, and click **Save Config (WheelFFB.ini)**.
+5. *(Optional) SimHub Setup*: Enable **SimHub UDP Telemetry** in `F8 -> HUD & Speedometer` (default port `9999`), open SimHub, select **Forza Horizon 5**, and set its UDP telemetry port to match (`9999`).
 
 ---
 
@@ -117,4 +114,7 @@ Output DLL is at `target/release/WheelFFB.dll` — rename to `WheelFFB.asi`.
 
 ## Credits
 
-- **[@gorys4121](https://github.com/gorys4121)** — For original Repo and Source!
+- **[@kingdroids66](https://github.com/kingdroids66)** — Map/Pause isolation, live Wheel & FFB toggle, FP auto-center & Center View bind, per-vehicle FP camera presets, and binoculars/steering stability fixes ([#7](https://github.com/gorys4121/Larp-FFB-mod/pull/7)), plus SimHub FH5 UDP telemetry bridge, FFB smoothing, manual ignition/keep-engine-on-exit, D-Pad binding, gamepad filter, Clear All Bindings, Numpad camera hotkeys, single-owner view-mode state machine, and dynamic keyboard hook ([#11](https://github.com/gorys4121/Larp-FFB-mod/pull/11)).
+- **[kipavy/gta6-wheel](https://github.com/kipavy/gta6-wheel)** (`GPL-3.0-or-later`) — Research for the exact `vehicle -> drivetrain -> gearbox` ECS link (`comp 0x32`), direct steering hook (`0x0513_5CA0`), vehicle lock/mass offsets, cabin steering wheel animation call site (`0x03D0_0CA0`), freewheel coast-trigger approach, and FFB safety guard concept.
+- **[maruyamajin/wheel-bridge](https://github.com/maruyamajin/wheel-bridge)** (`GPL-3.0-or-later`) — MOZA serial shift-LED protocol (crediting Monocoque & Boxflat) and FFB safety guard concept.
+- **[jackonick/Manual-6](https://github.com/jackonick/Manual-6)** (`GPL-3.0-or-later`) — Base gearbox hook (`0x0519_9c60`) and transmission offsets.
