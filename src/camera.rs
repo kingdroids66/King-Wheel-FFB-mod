@@ -13,7 +13,10 @@ use windows::Win32::System::Memory::{
     PAGE_EXECUTE_READWRITE, PAGE_READWRITE, VirtualAlloc, VirtualProtect, VirtualQuery,
 };
 use windows::Win32::System::Threading::GetCurrentProcess;
-use windows::Win32::UI::Input::KeyboardAndMouse::GetAsyncKeyState;
+use windows::Win32::UI::Input::KeyboardAndMouse::{
+    GetAsyncKeyState, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYEVENTF_KEYUP, SendInput,
+    VK_F7,
+};
 
 use crate::config::{CameraFollowMode, get_config};
 
@@ -71,6 +74,8 @@ static FP_SWAY_OFF_BITS: AtomicU32 = AtomicU32::new(0);
 static FP_FOV_BITS: AtomicU32 = AtomicU32::new(0x3f80_0000); // 1.0
 static FP_SAVED_MODE: AtomicU32 = AtomicU32::new(1);
 static TOGGLE_FP_REQ: AtomicBool = AtomicBool::new(false);
+static ON_FOOT_ZOOMING: AtomicBool = AtomicBool::new(false);
+static BINOC_RESET_UNTIL_MS: AtomicU64 = AtomicU64::new(0);
 static LAST_CFG_MODE: AtomicU32 = AtomicU32::new(u32::MAX);
 static LAST_VEH_FOR_MODE: AtomicBool = AtomicBool::new(false);
 static RECENTER_UNTIL_MS: AtomicU64 = AtomicU64::new(0);
@@ -271,6 +276,32 @@ fn set_view_mode(want_fp: bool, reason: &str) {
     }
 }
 
+/// Sends a brief synthetic `F7` tap on a background thread so on-foot First Person
+/// goes through the game's native view-switch handler (preserving ped/arms visibility
+/// after binocular zoom-out).
+fn tap_native_fp_key() {
+    std::thread::spawn(|| {
+        let make_input = |up: bool| INPUT {
+            r#type: INPUT_KEYBOARD,
+            Anonymous: INPUT_0 {
+                ki: KEYBDINPUT {
+                    wVk: VK_F7,
+                    wScan: 0x41, // Hardware scan code for F7
+                    dwFlags: if up { KEYEVENTF_KEYUP } else { Default::default() },
+                    time: 0,
+                    dwExtraInfo: 0,
+                },
+            },
+        };
+        let sz = std::mem::size_of::<INPUT>() as i32;
+        unsafe {
+            let _ = SendInput(&[make_input(false)], sz);
+            std::thread::sleep(std::time::Duration::from_millis(25));
+            let _ = SendInput(&[make_input(true)], sz);
+        }
+    });
+}
+
 /// Single-owner view-mode state machine; call once per frame on the main game thread.
 pub fn tick_view_mode() {
     let valid = VEH_VALID.load(Relaxed);
@@ -279,7 +310,20 @@ pub fn tick_view_mode() {
     let cfg_mode = cfg.cam_mode as u32;
     let prev_cfg = LAST_CFG_MODE.swap(cfg_mode, Relaxed);
 
+    // Complete the brief 2 -> 0 -> 2 pulse after on-foot binocular zoom-out to restore body/arms.
+    let reset_until = BINOC_RESET_UNTIL_MS.load(Relaxed);
+    if reset_until != 0 {
+        if valid {
+            BINOC_RESET_UNTIL_MS.store(0, Relaxed);
+        } else if now_ms() >= reset_until {
+            BINOC_RESET_UNTIL_MS.store(0, Relaxed);
+            set_view_mode(true, "binocular exit restore");
+            return;
+        }
+    }
+
     if TOGGLE_FP_REQ.swap(false, Relaxed) {
+        BINOC_RESET_UNTIL_MS.store(0, Relaxed);
         if let Some((_, cur)) = read_view_mode() {
             let next_fp = cur != FIRST_PERSON_MODE;
             set_view_mode(next_fp, if valid { "num5 in-car" } else { "num5 on-foot" });
@@ -448,7 +492,7 @@ unsafe extern "C" fn hook_cam_update(ac: *mut u8, flag: u64) {
         let alpha = (dt * 2.8 * cfg.cam_follow).clamp(0.01, 0.12);
         let max_step = dt * 2.4;
         let step = (wrap_angle(target_h - base_h) * alpha).clamp(-max_step, max_step);
-        let new_h = wrap_angle(base_h + step);
+        let new_h = base_h + step;
 
         SMOOTH_H_BITS.store(new_h.to_bits(), Relaxed);
         HAS_SMOOTH_H.store(true, Relaxed);
@@ -494,17 +538,37 @@ fn rot_axis(v: [f32; 3], axis: [f32; 3], angle: f32) -> [f32; 3] {
 
 unsafe extern "C" fn on_cam_finalize(cam: *mut u8, focal: *mut f32) {
     let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-    let cfg = get_config();
-    if cfg.cam_mode != CameraFollowMode::FirstPerson || !VEH_VALID.load(Relaxed) {
+    if !ptr_ok(cam as usize) {
+        return;
+    }
+    let zoom_x = unsafe { cam.add(CAM_ZOOM_X_AT).cast::<f32>().read_unaligned() };
+    let valid = VEH_VALID.load(Relaxed);
+
+    // On-foot binocular exit detector: when leaving zoom in FP, pulse 2 -> 0 -> 2 so body/arms return.
+    if !valid {
+        let in_fp = read_view_mode().is_some_and(|(_, cur)| cur == FIRST_PERSON_MODE);
+        let zooming = (0.05..0.95).contains(&zoom_x);
+        if in_fp && zooming {
+            if !ON_FOOT_ZOOMING.swap(true, Relaxed) {
+                crate::log_msg(&format!("camera: on-foot zoom entered (zoom_x={zoom_x:.3})"));
+            }
+        } else if ON_FOOT_ZOOMING.swap(false, Relaxed) && in_fp {
+            crate::log_msg(&format!("camera: on-foot zoom exited (zoom_x={zoom_x:.3}), pulsing FP"));
+            set_view_mode(false, "binocular exit pulse");
+            BINOC_RESET_UNTIL_MS.store(now_ms() + 60, Relaxed);
+        }
         enforce_first_person(false);
         return;
     }
-    if !ptr_ok(cam as usize) {
+    ON_FOOT_ZOOMING.store(false, Relaxed);
+
+    let cfg = get_config();
+    if cfg.cam_mode != CameraFollowMode::FirstPerson {
+        enforce_first_person(false);
         return;
     }
 
     // Pause dynamic head motion when holding Look Behind ('C'), Right Mouse, or ADS zoom.
-    let zoom_x = unsafe { cam.add(CAM_ZOOM_X_AT).cast::<f32>().read_unaligned() };
     let aiming = (0.05..0.95).contains(&zoom_x)
         || unsafe { GetAsyncKeyState(0x43) } < 0
         || unsafe { GetAsyncKeyState(0x02) } < 0;
