@@ -114,6 +114,8 @@ Output DLL is at `target/release/WheelFFB.dll` — rename to `WheelFFB.asi`.
 
 ## Credits
 
+- **[@gorys4121](https://github.com/gorys4121)** — For original Repo, source and ongoing updates!
+
 - **[@kingdroids66](https://github.com/kingdroids66)** — Map/Pause isolation, live Wheel & FFB toggle, FP auto-center & Center View bind, per-vehicle FP camera presets, and binoculars/steering stability fixes ([#7](https://github.com/gorys4121/Larp-FFB-mod/pull/7)), plus SimHub FH5 UDP telemetry bridge, FFB smoothing, manual ignition/keep-engine-on-exit, D-Pad binding, gamepad filter, Clear All Bindings, Numpad camera hotkeys, single-owner view-mode state machine, and dynamic keyboard hook ([#11](https://github.com/gorys4121/Larp-FFB-mod/pull/11)).
 - **[kipavy/gta6-wheel](https://github.com/kipavy/gta6-wheel)** (`GPL-3.0-or-later`) — Research for the exact `vehicle -> drivetrain -> gearbox` ECS link (`comp 0x32`), direct steering hook (`0x0513_5CA0`), vehicle lock/mass offsets, cabin steering wheel animation call site (`0x03D0_0CA0`), freewheel coast-trigger approach, and FFB safety guard concept.
 - **[maruyamajin/wheel-bridge](https://github.com/maruyamajin/wheel-bridge)** (`GPL-3.0-or-later`) — MOZA serial shift-LED protocol (crediting Monocoque & Boxflat) and FFB safety guard concept.
