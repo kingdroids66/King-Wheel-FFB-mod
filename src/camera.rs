@@ -74,7 +74,10 @@ static TOGGLE_FP_REQ: AtomicBool = AtomicBool::new(false);
 static LAST_CFG_MODE: AtomicU32 = AtomicU32::new(u32::MAX);
 static LAST_VEH_FOR_MODE: AtomicBool = AtomicBool::new(false);
 static RECENTER_UNTIL_MS: AtomicU64 = AtomicU64::new(0);
-static FP_CENTER_LOCK: AtomicBool = AtomicBool::new(false);
+static LAST_VEH_EXIT_MS: AtomicU64 = AtomicU64::new(0);
+static GLANCE_DIR: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(0); // -1=left, 0=fwd, 1=right, 2=back
+static REV_ACTIVE: AtomicBool = AtomicBool::new(false);
+static GLANCE_SMOOTH_BITS: AtomicU32 = AtomicU32::new(0);
 
 static STEER_SMOOTH_BITS: AtomicU32 = AtomicU32::new(0);
 static HAS_SMOOTH_H: AtomicBool = AtomicBool::new(false);
@@ -113,8 +116,13 @@ pub fn set_vehicle_state(
     steer_norm: f32,
 ) {
     let was_valid = VEH_VALID.swap(valid, Relaxed);
-    if valid && !was_valid {
-        request_recenter();
+    if !valid && was_valid {
+        LAST_VEH_EXIT_MS.store(now_ms(), Relaxed);
+    } else if valid && !was_valid {
+        let exit_ms = LAST_VEH_EXIT_MS.load(Relaxed);
+        if exit_ms == 0 || now_ms().saturating_sub(exit_ms) > 500 {
+            request_recenter();
+        }
     }
     FWD_X_BITS.store(fwd_x.to_bits(), Relaxed);
     FWD_Y_BITS.store(fwd_y.to_bits(), Relaxed);
@@ -125,7 +133,6 @@ pub fn set_vehicle_state(
     if !valid {
         STEER_SMOOTH_BITS.store(0, Relaxed);
         HAS_SMOOTH_H.store(false, Relaxed);
-        FP_CENTER_LOCK.store(false, Relaxed);
         FP_YAW_OFF_BITS.store(0, Relaxed);
         FP_ROLL_OFF_BITS.store(0, Relaxed);
         FP_SURGE_OFF_BITS.store(0, Relaxed);
@@ -148,26 +155,30 @@ pub fn set_fp_dynamics(v_fwd: f32, v_lat: f32, yaw_rate: f32, gas: f32, brake: f
     FP_BRAKE_BITS.store(brake.to_bits(), Relaxed);
 }
 
+pub fn set_glance_and_reverse(glance_dir: i32, reverse_cam: bool) {
+    GLANCE_DIR.store(glance_dir, Relaxed);
+    REV_ACTIVE.store(reverse_cam, Relaxed);
+}
+
 pub fn is_hooked() -> bool {
     HOOKED.load(Relaxed) || FP_HOOKED.load(Relaxed)
 }
 
 pub fn notify_user_orbit() {
     USER_ORBIT_UNTIL_MS.store(now_ms() + 800, Relaxed);
+    RECENTER_UNTIL_MS.store(0, Relaxed);
     HAS_SMOOTH_H.store(false, Relaxed);
-    FP_CENTER_LOCK.store(false, Relaxed);
 }
 
 pub fn request_recenter() {
     RECENTER_UNTIL_MS.store(now_ms() + 600, Relaxed);
     USER_ORBIT_UNTIL_MS.store(0, Relaxed);
     HAS_SMOOTH_H.store(false, Relaxed);
-    FP_CENTER_LOCK.store(true, Relaxed);
     FP_YAW_OFF_BITS.store(0, Relaxed);
 }
 
 pub fn toggle_fp() {
-    TOGGLE_FP_REQ.store(true, Relaxed); // Request to toggle first-person mode on the next frame.
+    TOGGLE_FP_REQ.store(true, Relaxed);
 }
 
 pub fn set_vehicle_model(model: u64) {
@@ -260,8 +271,7 @@ fn set_view_mode(want_fp: bool, reason: &str) {
     }
 }
 
-/// Runs once per frame on the main game thread (`hook_set_left_stick`).
-/// Single owner of all `VIEW_STATE_MODE_AT` transitions (in-car, on-foot, F8, and Numpad 5).
+/// Single-owner view-mode state machine; call once per frame on the main game thread.
 pub fn tick_view_mode() {
     let valid = VEH_VALID.load(Relaxed);
     let was_valid = LAST_VEH_FOR_MODE.swap(valid, Relaxed);
@@ -269,36 +279,27 @@ pub fn tick_view_mode() {
     let cfg_mode = cfg.cam_mode as u32;
     let prev_cfg = LAST_CFG_MODE.swap(cfg_mode, Relaxed);
 
-    // 1. Explicit Numpad 5 toggle (works identically in-car and on foot, keeping F8 synced)
     if TOGGLE_FP_REQ.swap(false, Relaxed) {
         if let Some((_, cur)) = read_view_mode() {
             let next_fp = cur != FIRST_PERSON_MODE;
             set_view_mode(next_fp, if valid { "num5 in-car" } else { "num5 on-foot" });
-            let next_mode = if next_fp {
-                CameraFollowMode::FirstPerson
-            } else {
-                CameraFollowMode::Off
-            };
+            let next_mode = if next_fp { CameraFollowMode::FirstPerson } else { CameraFollowMode::Off };
             LAST_CFG_MODE.store(next_mode as u32, Relaxed);
             crate::config::update_config(|c| c.cam_mode = next_mode);
         }
         return;
     }
 
-    // 2. Entering a vehicle: if F8 says FirstPerson, switch to FP;
-    //    if already in FP from on-foot F7, sync F8 to FirstPerson so seat/FOV presets engage.
     if valid && !was_valid {
         if cfg.cam_mode == CameraFollowMode::FirstPerson {
             set_view_mode(true, "vehicle entry");
         } else if read_view_mode().is_some_and(|(_, cur)| cur == FIRST_PERSON_MODE) {
             LAST_CFG_MODE.store(CameraFollowMode::FirstPerson as u32, Relaxed);
             crate::config::update_config(|c| c.cam_mode = CameraFollowMode::FirstPerson);
-            crate::log_msg("camera: synced cam_mode -> FirstPerson (entered vehicle in FP)");
         }
         return;
     }
 
-    // 3. F8 menu Camera Follow Mode changed while in a vehicle
     if valid && prev_cfg != u32::MAX && prev_cfg != cfg_mode {
         if cfg.cam_mode == CameraFollowMode::FirstPerson {
             set_view_mode(true, "f8 menu");
@@ -308,14 +309,19 @@ pub fn tick_view_mode() {
     }
 }
 
+fn enforce_first_person(_want_fp: bool) {
+    // View-mode transitions are now owned exclusively by `tick_view_mode()` on the main thread.
+}
+
 unsafe extern "C" fn hook_cam_update(ac: *mut u8, flag: u64) {
     let orig: unsafe extern "C" fn(*mut u8, u64) = unsafe { std::mem::transmute(ORIG_CAM_UPDATE) };
     unsafe { orig(ac, flag) };
-    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
 
+    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
     let cfg = get_config();
     let valid = VEH_VALID.load(Relaxed);
     if cfg.cam_mode == CameraFollowMode::FirstPerson && valid {
+        enforce_first_person(true);
         HAS_SMOOTH_H.store(false, Relaxed);
         if now_ms() < RECENTER_UNTIL_MS.load(Relaxed) && ptr_ok(ac as usize) {
             unsafe {
@@ -341,6 +347,7 @@ unsafe extern "C" fn hook_cam_update(ac: *mut u8, flag: u64) {
         }
         return;
     }
+    enforce_first_person(false);
 
     if cfg.cam_mode == CameraFollowMode::Off || !valid {
         HAS_SMOOTH_H.store(false, Relaxed);
@@ -396,7 +403,15 @@ unsafe extern "C" fn hook_cam_update(ac: *mut u8, flag: u64) {
         let forward_dot = fwd_x * vel_x + fwd_y * vel_y;
 
         let mut target_h = car_h;
-        if speed > 8.0 && forward_dot > 4.0 {
+        let glance = GLANCE_DIR.load(Relaxed);
+        let auto_rev = cfg.auto_reverse_cam && REV_ACTIVE.load(Relaxed);
+        if glance == 2 || auto_rev {
+            target_h = wrap_angle(car_h + std::f32::consts::PI);
+        } else if glance == -1 {
+            target_h = wrap_angle(car_h + 1.25);
+        } else if glance == 1 {
+            target_h = wrap_angle(car_h - 1.25);
+        } else if speed > 8.0 && forward_dot > 4.0 {
             let fwd_ratio = (forward_dot / speed).clamp(0.0, 1.0);
             let max_blend = match cfg.cam_mode {
                 CameraFollowMode::Chase => 0.12,
@@ -418,7 +433,15 @@ unsafe extern "C" fn hook_cam_update(ac: *mut u8, flag: u64) {
         }
 
         let base_h = if HAS_SMOOTH_H.load(Relaxed) {
-            f32::from_bits(SMOOTH_H_BITS.load(Relaxed))
+            let prev_h = f32::from_bits(SMOOTH_H_BITS.load(Relaxed));
+            // If GTA's heading jumped away from what we wrote last frame, the user is orbiting with mouse/stick.
+            // Skip this check during explicit glance or auto-reverse so GTA's own auto-center doesn't cancel it.
+            if glance == 0 && !auto_rev && wrap_angle(cur_h - prev_h).abs() > 0.03 {
+                USER_ORBIT_UNTIL_MS.store(now + 1000, Relaxed);
+                HAS_SMOOTH_H.store(false, Relaxed);
+                return;
+            }
+            prev_h
         } else {
             cur_h
         };
@@ -471,15 +494,12 @@ fn rot_axis(v: [f32; 3], axis: [f32; 3], angle: f32) -> [f32; 3] {
 
 unsafe extern "C" fn on_cam_finalize(cam: *mut u8, focal: *mut f32) {
     let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-    if !VEH_VALID.load(Relaxed) {
-        return;
-    }
     let cfg = get_config();
-    if cfg.cam_mode != CameraFollowMode::FirstPerson {
+    if cfg.cam_mode != CameraFollowMode::FirstPerson || !VEH_VALID.load(Relaxed) {
+        enforce_first_person(false);
         return;
     }
-    // Only apply cockpit head motion/FOV/seat when the game is actually in First Person.
-    if read_view_mode().is_none_or(|(_, cur)| cur != FIRST_PERSON_MODE) {
+    if !ptr_ok(cam as usize) {
         return;
     }
 
@@ -491,6 +511,8 @@ unsafe extern "C" fn on_cam_finalize(cam: *mut u8, focal: *mut f32) {
     if aiming {
         return;
     }
+
+    enforce_first_person(true);
 
     unsafe {
         let read_v3 = |off: usize| -> [f32; 3] {
@@ -524,7 +546,7 @@ unsafe extern "C" fn on_cam_finalize(cam: *mut u8, focal: *mut f32) {
         let gas = f32::from_bits(FP_GAS_BITS.load(Relaxed));
         let brake = f32::from_bits(FP_BRAKE_BITS.load(Relaxed));
 
-        let scale = cfg.cam_follow.clamp(0.1, 2.0);
+        let scale = cfg.cam_follow.clamp(0.2, 2.0);
         let spd_t = ((speed - 2.0) / 14.0).clamp(0.0, 1.0);
         let drift_slip = if speed > 4.0 && v_fwd > 2.0 {
             (-v_lat).atan2(v_fwd.abs().max(5.0)).clamp(-0.55, 0.55)
@@ -532,49 +554,72 @@ unsafe extern "C" fn on_cam_finalize(cam: *mut u8, focal: *mut f32) {
             0.0
         };
 
-        // 1. Smooth look-ahead into turns & drift slip
-        let target_yaw = ((-steer * 0.22) + drift_slip * 0.36) * spd_t * scale;
+        // Measure how far off-center the driver is looking so side-looks never fight dynamic head motion.
+        let car_fx = f32::from_bits(FWD_X_BITS.load(Relaxed));
+        let car_fy = f32::from_bits(FWD_Y_BITS.load(Relaxed));
+        let car_len = (car_fx * car_fx + car_fy * car_fy).sqrt();
+        let car_fwd = if car_len > 0.01 {
+            [car_fx / car_len, car_fy / car_len, 0.0]
+        } else {
+            fwd
+        };
+        let look_off = if car_len > 0.01 && (fwd[0] * fwd[0] + fwd[1] * fwd[1]) > 0.01 {
+            let car_h = (-car_fx).atan2(car_fy);
+            let cam_h = (-fwd[0]).atan2(fwd[1]);
+            wrap_angle(cam_h - car_h).abs()
+        } else {
+            0.0
+        };
+        let orbiting = now_ms() < USER_ORBIT_UNTIL_MS.load(Relaxed);
+        let center_w = if orbiting {
+            0.0
+        } else {
+            1.0 - ((look_off - 0.18) / 0.35).clamp(0.0, 1.0)
+        };
+
+        // 1. Smooth look-ahead into turns & drift slip (or bindable cockpit glance / auto-reverse cam)
+        let glance = GLANCE_DIR.load(Relaxed);
+        let auto_rev = cfg.auto_reverse_cam && REV_ACTIVE.load(Relaxed);
+        let glance_target = if glance == 2 || auto_rev {
+            std::f32::consts::PI
+        } else if glance == -1 {
+            1.26
+        } else if glance == 1 {
+            -1.26
+        } else {
+            0.0
+        };
+        let prev_g = f32::from_bits(GLANCE_SMOOTH_BITS.load(Relaxed));
+        let glance_yaw = prev_g * 0.72 + glance_target * 0.28;
+        GLANCE_SMOOTH_BITS.store(glance_yaw.to_bits(), Relaxed);
+
+        let target_yaw = if glance_target.abs() > 0.1 {
+            0.0
+        } else {
+            ((-steer * 0.22) + drift_slip * 0.36) * spd_t * scale * center_w
+        };
         let prev_yaw = f32::from_bits(FP_YAW_OFF_BITS.load(Relaxed));
         let yaw_off = (prev_yaw * 0.88 + target_yaw * 0.12).clamp(-0.42, 0.42);
         FP_YAW_OFF_BITS.store(yaw_off.to_bits(), Relaxed);
+        let total_yaw = yaw_off + glance_yaw;
 
         // 2. Cornering G-force head roll
-        let target_roll = (-yaw_rate * 0.045 * spd_t * scale).clamp(-0.075, 0.075);
+        let target_roll = (-yaw_rate * 0.045 * spd_t * scale * center_w).clamp(-0.075, 0.075);
         let prev_roll = f32::from_bits(FP_ROLL_OFF_BITS.load(Relaxed));
         let roll_off = prev_roll * 0.90 + target_roll * 0.10;
         FP_ROLL_OFF_BITS.store(roll_off.to_bits(), Relaxed);
 
-        // 3. Longitudinal head surge (accel pushes head back, braking shifts forward) & lateral sway
-        let target_surge = ((brake * 0.032 - gas * 0.024) * spd_t * scale).clamp(-0.04, 0.04);
+        // 3. Longitudinal head surge & lateral sway (faded out when looking sideways)
+        let target_surge = ((brake * 0.032 - gas * 0.024) * spd_t * scale * center_w).clamp(-0.04, 0.04);
         let prev_surge = f32::from_bits(FP_SURGE_OFF_BITS.load(Relaxed));
         let surge = prev_surge * 0.90 + target_surge * 0.10;
         FP_SURGE_OFF_BITS.store(surge.to_bits(), Relaxed);
 
-        let target_sway = (yaw_rate * 0.018 * spd_t * scale).clamp(-0.03, 0.03);
+        let target_sway = (yaw_rate * 0.018 * spd_t * scale * center_w).clamp(-0.03, 0.03);
         let prev_sway = f32::from_bits(FP_SWAY_OFF_BITS.load(Relaxed));
         let sway = prev_sway * 0.90 + target_sway * 0.10;
         FP_SWAY_OFF_BITS.store(sway.to_bits(), Relaxed);
 
-        // Align cockpit view straight ahead on vehicle entry or when Center View is pressed.
-        let mut center_corr = 0.0f32;
-        if FP_CENTER_LOCK.load(Relaxed) {
-            let fwd_x = f32::from_bits(FWD_X_BITS.load(Relaxed));
-            let fwd_y = f32::from_bits(FWD_Y_BITS.load(Relaxed));
-            if (fwd_x * fwd_x + fwd_y * fwd_y) > 0.01 && (fwd[0] * fwd[0] + fwd[1] * fwd[1]) > 0.01 {
-                let car_h = (-fwd_x).atan2(fwd_y);
-                let cam_h = (-fwd[0]).atan2(fwd[1]);
-                let err = wrap_angle(car_h - cam_h);
-                if err.is_finite() {
-                    if err.abs() < 0.04 && now_ms() >= RECENTER_UNTIL_MS.load(Relaxed) {
-                        FP_CENTER_LOCK.store(false, Relaxed);
-                    } else {
-                        center_corr = err;
-                    }
-                }
-            }
-        }
-
-        let total_yaw = yaw_off + center_corr;
         let new_fwd = norm3(rot_axis(fwd, up, total_yaw));
         let right_yawed = norm3(rot_axis(right, up, total_yaw));
         let new_right = norm3(rot_axis(right_yawed, new_fwd, roll_off));
@@ -589,10 +634,11 @@ unsafe extern "C" fn on_cam_finalize(cam: *mut u8, focal: *mut f32) {
         let seat_z = prev_sz * 0.92 + target_sz * 0.08;
         FP_SEAT_Z_SMOOTH_BITS.store(seat_z.to_bits(), Relaxed);
 
+        // Apply seat fore/aft along the car's forward axis so looking sideways never slides you through the door.
         let new_pos = [
-            pos[0] + fwd[0] * (surge + seat_y) + right[0] * sway + up[0] * seat_z,
-            pos[1] + fwd[1] * (surge + seat_y) + right[1] * sway + up[1] * seat_z,
-            pos[2] + fwd[2] * (surge + seat_y) + right[2] * sway + up[2] * seat_z,
+            pos[0] + car_fwd[0] * (surge + seat_y) + right[0] * sway + up[0] * seat_z,
+            pos[1] + car_fwd[1] * (surge + seat_y) + right[1] * sway + up[1] * seat_z,
+            pos[2] + car_fwd[2] * (surge + seat_y) + right[2] * sway + up[2] * seat_z,
         ];
 
         write_v3(CAM_RIGHT_AT, new_right);
