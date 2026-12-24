@@ -5,6 +5,7 @@ use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicU64, Ordering::Relaxed};
 use std::time::Duration;
 
+use std::ffi::c_void;
 use windows::Win32::Foundation::{COLORREF, HINSTANCE, HWND, LPARAM, LRESULT, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::{
     BeginPaint, CreateFontW, CreatePen, CreateRoundRectRgn, CreateSolidBrush, DeleteObject,
@@ -20,12 +21,14 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     CallNextHookEx, CreateWindowExW, DefWindowProcW, DispatchMessageW, GetClientRect,
-    GetForegroundWindow, GetWindowThreadProcessId, HHOOK, IDC_ARROW, KBDLLHOOKSTRUCT, LWA_ALPHA,
-    LoadCursorW, MSG, PM_REMOVE, PeekMessageW, PostQuitMessage, RegisterClassW, SW_HIDE, SW_SHOW,
-    SetForegroundWindow, SetLayeredWindowAttributes, SetWindowsHookExW, ShowWindow,
-    TranslateMessage, UnhookWindowsHookEx, WH_KEYBOARD_LL, WM_DESTROY, WM_KEYDOWN, WM_LBUTTONDOWN,
-    WM_LBUTTONUP, WM_MOUSEMOVE, WM_PAINT, WM_RBUTTONDOWN, WM_SYSKEYDOWN, WNDCLASSW, WS_EX_LAYERED,
-    WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
+    GetForegroundWindow, GetSystemMetrics, GetWindowThreadProcessId, HHOOK, HWND_TOPMOST,
+    IDC_ARROW, KBDLLHOOKSTRUCT, LWA_ALPHA, LoadCursorW, MSG, PM_REMOVE, PeekMessageW,
+    PostQuitMessage, RegisterClassW, SM_CXSCREEN, SM_CYSCREEN, SW_HIDE, SW_SHOW, SW_SHOWNA,
+    SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SetForegroundWindow, SetLayeredWindowAttributes,
+    SetWindowPos, SetWindowsHookExW, ShowWindow, TranslateMessage, UnhookWindowsHookEx,
+    WH_KEYBOARD_LL, WM_DESTROY, WM_KEYDOWN, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE,
+    WM_MOUSEWHEEL, WM_PAINT, WM_RBUTTONDOWN, WM_SYSKEYDOWN, WNDCLASSW, WS_EX_LAYERED,
+    WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
 };
 use windows::core::PCWSTR;
 use crate::gfx::{Canvas, lerp_rgb, rgb_to_cref};
@@ -174,47 +177,211 @@ static LL_BKS: AtomicBool = AtomicBool::new(false);
 static LL_DEL: AtomicBool = AtomicBool::new(false);
 static LL_PGU: AtomicBool = AtomicBool::new(false);
 static LL_PGD: AtomicBool = AtomicBool::new(false);
+static LL_F8: AtomicBool = AtomicBool::new(false);
+static LL_F8_HELD: AtomicBool = AtomicBool::new(false);
 
 unsafe extern "system" fn ll_kb_proc(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
-    if code >= 0 && MENU_OPEN.load(Relaxed) {
+    if code >= 0 {
         let kb = unsafe { &*(lparam.0 as *const KBDLLHOOKSTRUCT) };
         let vk = kb.vkCode as u16;
         let is_down = wparam.0 as u32 == WM_KEYDOWN || wparam.0 as u32 == WM_SYSKEYDOWN;
-        let block = matches!(
-            vk,
-            v if v == VK_UP.0
-                || v == VK_DOWN.0
-                || v == VK_LEFT.0
-                || v == VK_RIGHT.0
-                || v == VK_RETURN.0
-                || v == VK_BACK.0
-                || v == VK_ESCAPE.0
-                || v == VK_DELETE.0
-                || v == VK_PRIOR.0
-                || v == VK_NEXT.0
-                || v == 0x57 // W
-                || v == 0x41 // A
-                || v == 0x53 // S
-                || v == 0x44 // D
-                || v == 0x46 // F
-                || v == 0x20 // Space
-        );
-        if is_down {
-            if vk == VK_UP.0 { LL_UP.store(true, Relaxed); }
-            else if vk == VK_DOWN.0 { LL_DN.store(true, Relaxed); }
-            else if vk == VK_LEFT.0 { LL_LT.store(true, Relaxed); }
-            else if vk == VK_RIGHT.0 { LL_RT.store(true, Relaxed); }
-            else if vk == VK_RETURN.0 { LL_ENT.store(true, Relaxed); }
-            else if vk == VK_BACK.0 || vk == VK_ESCAPE.0 { LL_BKS.store(true, Relaxed); }
-            else if vk == VK_DELETE.0 { LL_DEL.store(true, Relaxed); }
-            else if vk == VK_PRIOR.0 { LL_PGU.store(true, Relaxed); }
-            else if vk == VK_NEXT.0 { LL_PGD.store(true, Relaxed); }
+        // Swallow F8 while our game process is foreground (or menu is open) so Vodka's built-in
+        // F8 `cycle_auto_center` hotkey never toggles VehicleAutoCenter to `Off`.
+        if vk == VK_F8.0 {
+            let active = MENU_OPEN.load(Relaxed) || is_our_process_foreground();
+            if is_down {
+                if active {
+                    if !LL_F8_HELD.swap(true, Relaxed) {
+                        LL_F8.store(true, Relaxed);
+                    }
+                    return LRESULT(1);
+                }
+            } else {
+                let was_held = LL_F8_HELD.swap(false, Relaxed);
+                if was_held || active {
+                    return LRESULT(1);
+                }
+            }
         }
-        if is_down && block {
-            return LRESULT(1);
+        if MENU_OPEN.load(Relaxed) {
+            let block = matches!(
+                vk,
+                v if v == VK_UP.0
+                    || v == VK_DOWN.0
+                    || v == VK_LEFT.0
+                    || v == VK_RIGHT.0
+                    || v == VK_RETURN.0
+                    || v == VK_BACK.0
+                    || v == VK_ESCAPE.0
+                    || v == VK_DELETE.0
+                    || v == VK_PRIOR.0
+                    || v == VK_NEXT.0
+                    || v == 0x57 // W
+                    || v == 0x41 // A
+                    || v == 0x53 // S
+                    || v == 0x44 // D
+                    || v == 0x46 // F
+                    || v == 0x20 // Space
+            );
+            if is_down {
+                if vk == VK_UP.0 { LL_UP.store(true, Relaxed); }
+                else if vk == VK_DOWN.0 { LL_DN.store(true, Relaxed); }
+                else if vk == VK_LEFT.0 { LL_LT.store(true, Relaxed); }
+                else if vk == VK_RIGHT.0 { LL_RT.store(true, Relaxed); }
+                else if vk == VK_RETURN.0 { LL_ENT.store(true, Relaxed); }
+                else if vk == VK_BACK.0 || vk == VK_ESCAPE.0 { LL_BKS.store(true, Relaxed); }
+                else if vk == VK_DELETE.0 { LL_DEL.store(true, Relaxed); }
+                else if vk == VK_PRIOR.0 { LL_PGU.store(true, Relaxed); }
+                else if vk == VK_NEXT.0 { LL_PGD.store(true, Relaxed); }
+            }
+            if is_down && block {
+                return LRESULT(1);
+            }
         }
     }
     unsafe { CallNextHookEx(None::<HHOOK>, code, wparam, lparam) }
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct RawInputDev {
+    us_usage_page: u16,
+    us_usage: u16,
+    dw_flags: u32,
+    hwnd_target: *mut c_void,
+}
+
+const RIDEV_REMOVE_U32: u32 = 0x0000_0001;
+const RIDEV_NOLEGACY_U32: u32 = 0x0000_0030;
+const RIDEV_CAPTUREMOUSE_U32: u32 = 0x0000_0200;
+const WM_MOUSEACTIVATE_MSG: u32 = 0x0021;
+const MA_NOACTIVATE_RES: isize = 3;
+
+#[link(name = "user32")]
+unsafe extern "system" {
+    fn GetRegisteredRawInputDevices(
+        p_raw_input_devices: *mut RawInputDev,
+        pui_num_devices: *mut u32,
+        cb_size: u32,
+    ) -> u32;
+    fn RegisterRawInputDevices(
+        p_raw_input_devices: *const RawInputDev,
+        ui_num_devices: u32,
+        cb_size: u32,
+    ) -> i32;
+}
+
+/// Redirects the process's HID Mouse Raw Input (`0x01 / 0x02`) away from Vodka's game `HWND`
+/// to `sink_hwnd` (`catcher_hwnd`) with legacy Win32 mouse messages enabled while F8 is open,
+/// returning Vodka's previous `RawInputDev` registration so it restores cleanly when F8 closes.
+fn redirect_mouse_raw_input_to(sink_hwnd: HWND) -> Option<RawInputDev> {
+    let cb = std::mem::size_of::<RawInputDev>() as u32;
+    let mut count = 0u32;
+    unsafe {
+        let _ = GetRegisteredRawInputDevices(std::ptr::null_mut(), &mut count, cb);
+    }
+    let mut prev_mouse: Option<RawInputDev> = None;
+    if count > 0 && count <= 64 {
+        let mut list = vec![
+            RawInputDev {
+                us_usage_page: 0,
+                us_usage: 0,
+                dw_flags: 0,
+                hwnd_target: std::ptr::null_mut(),
+            };
+            count as usize
+        ];
+        let got = unsafe { GetRegisteredRawInputDevices(list.as_mut_ptr(), &mut count, cb) };
+        if got != u32::MAX {
+            for d in list.into_iter().take(got as usize) {
+                if d.us_usage_page == 0x01 && d.us_usage == 0x02 {
+                    prev_mouse = Some(d);
+                    break;
+                }
+            }
+        }
+    }
+    // Redirect `WM_INPUT` mouse packets to `catcher_hwnd` (which ignores them) and clear `RIDEV_NOLEGACY`
+    // so native OS cursor motion, clicks, wheel scroll, and `SetCapture` HUD dragging run at full speed.
+    let sink = RawInputDev {
+        us_usage_page: 0x01,
+        us_usage: 0x02,
+        dw_flags: 0,
+        hwnd_target: sink_hwnd.0,
+    };
+    unsafe {
+        let _ = RegisterRawInputDevices(&sink, 1, cb);
+    }
+    prev_mouse
+}
+
+/// Re-verifies while F8 is open that SDL3/Vodka hasn't reclaimed Mouse Raw Input (`0x01 / 0x02`)
+/// after submenu navigation or HUD window style updates.
+fn ensure_mouse_raw_input_redirected(sink_hwnd: HWND, saved: &mut Option<RawInputDev>) {
+    let cb = std::mem::size_of::<RawInputDev>() as u32;
+    let mut count = 0u32;
+    unsafe {
+        let _ = GetRegisteredRawInputDevices(std::ptr::null_mut(), &mut count, cb);
+    }
+    let mut already_ours = false;
+    if count > 0 && count <= 64 {
+        let mut list = vec![
+            RawInputDev {
+                us_usage_page: 0,
+                us_usage: 0,
+                dw_flags: 0,
+                hwnd_target: std::ptr::null_mut(),
+            };
+            count as usize
+        ];
+        let got = unsafe { GetRegisteredRawInputDevices(list.as_mut_ptr(), &mut count, cb) };
+        if got != u32::MAX {
+            for d in list.into_iter().take(got as usize) {
+                if d.us_usage_page == 0x01 && d.us_usage == 0x02 {
+                    if d.hwnd_target == sink_hwnd.0 && (d.dw_flags & RIDEV_NOLEGACY_U32) == 0 {
+                        already_ours = true;
+                    } else {
+                        // Vodka/SDL3 re-registered its own game HWND; update saved target & reclaim!
+                        *saved = Some(d);
+                    }
+                    break;
+                }
+            }
+        }
+    }
+    if !already_ours {
+        let sink = RawInputDev {
+            us_usage_page: 0x01,
+            us_usage: 0x02,
+            dw_flags: 0,
+            hwnd_target: sink_hwnd.0,
+        };
+        unsafe {
+            let _ = RegisterRawInputDevices(&sink, 1, cb);
+        }
+    }
+}
+
+fn restore_mouse_raw_input(saved: Option<RawInputDev>) {
+    let cb = std::mem::size_of::<RawInputDev>() as u32;
+    if let Some(mut dev) = saved {
+        if (dev.dw_flags & RIDEV_NOLEGACY_U32) == 0 {
+            dev.dw_flags &= !RIDEV_CAPTUREMOUSE_U32;
+        }
+        unsafe {
+            let _ = RegisterRawInputDevices(&dev, 1, cb);
+        }
+    } else {
+        let rem = RawInputDev {
+            us_usage_page: 0x01,
+            us_usage: 0x02,
+            dw_flags: RIDEV_REMOVE_U32,
+            hwnd_target: std::ptr::null_mut(),
+        };
+        unsafe {
+            let _ = RegisterRawInputDevices(&rem, 1, cb);
+        }
+    }
 }
 
 fn is_our_process_foreground() -> bool {
@@ -481,14 +648,24 @@ fn apply_preset(idx: i32) {
 fn clear_binding(c: &mut Config, idx: i32) {
     match idx {
         0 => c.bind_steer = None,
-        1 => c.bind_gas = None,
-        2 => c.bind_brake = None,
-        3 => c.bind_clutch = None,
+        1 => {
+            c.bind_gas = None;
+            c.calib_gas = None;
+        }
+        2 => {
+            c.bind_brake = None;
+            c.calib_brake = None;
+        }
+        3 => {
+            c.bind_clutch = None;
+            c.calib_clutch = None;
+        }
         4 => c.bind_shift_up = None,
         5 => c.bind_shift_down = None,
         6 => {
             c.bind_handbrake = None;
             c.bind_handbrake_axis = None;
+            c.calib_handbrake = None;
         }
         7 => c.bind_clutch_btn = None,
         8..=14 => c.bind_gears[(idx - 8) as usize] = None,
@@ -929,120 +1106,156 @@ fn build_items(page: Page, cfg: &Config) -> Vec<MenuItem> {
                 },
             },
         ],
-        Page::Camera => vec![
-            MenuItem {
-                id: 40,
-                label: "Camera Follow Mode",
-                desc: "Off (manual), Chase, Drift Apex, or First Person (dynamic cockpit drivecam).",
-                kind: RowKind::Value {
-                    text: cfg.cam_mode.label().to_string(),
-                    frac: match cfg.cam_mode {
-                        CameraFollowMode::Off => 0.0,
-                        CameraFollowMode::Chase => 0.33,
-                        CameraFollowMode::DriftApex => 0.67,
-                        CameraFollowMode::FirstPerson => 1.0,
+        Page::Camera => {
+            let fov_min = crate::config::FP_FOV_MIN_DEG;
+            let fov_span = (crate::config::FP_FOV_MAX_DEG - fov_min).max(1.0);
+            let def_car_deg = crate::config::default_car_fp_fov_deg(cfg);
+            let (_, vodka_custom) = crate::config::runner_fp_fov();
+            let mut v = vec![
+                MenuItem {
+                    id: 40,
+                    label: "Camera Follow Mode",
+                    desc: "Off (manual), Chase, Drift Apex, or First Person (dynamic cockpit drivecam).",
+                    kind: RowKind::Value {
+                        text: cfg.cam_mode.label().to_string(),
+                        frac: match cfg.cam_mode {
+                            CameraFollowMode::Off => 0.0,
+                            CameraFollowMode::Chase => 0.33,
+                            CameraFollowMode::DriftApex => 0.67,
+                            CameraFollowMode::FirstPerson => 1.0,
+                        },
                     },
                 },
-            },
-            MenuItem {
-                id: 41,
-                label: "Camera Follow Speed",
-                desc: "How quickly the camera centers behind the car when driving or turning.",
-                kind: RowKind::Value {
-                    text: format!("{:.0}%", cfg.cam_follow * 100.0),
-                    frac: ((cfg.cam_follow - 0.1) / 1.9).clamp(0.0, 1.0),
-                },
-            },
-            MenuItem {
-                id: 42,
-                label: "Drift Apex Look",
-                desc: "Maximum look-to-apex angle toward the corner/drift direction (0 - 40 deg).",
-                kind: RowKind::Value {
-                    text: format!("{:.0} deg", cfg.cam_apex),
-                    frac: (cfg.cam_apex / 40.0).clamp(0.0, 1.0),
-                },
-            },
-            MenuItem {
-                id: 46,
-                label: "FP Seat Fore / Aft",
-                desc: "First-Person seat forward/back (-20 to +20 cm; auto-saves per car when seated).",
-                kind: RowKind::Value {
-                    text: {
-                        let sy = if camera::current_vehicle_model() != 0 {
-                            camera::current_seat_y()
-                        } else {
-                            cfg.fp_seat_y
-                        };
-                        format!("{:+.0} cm", sy * 100.0)
-                    },
-                    frac: {
-                        let sy = if camera::current_vehicle_model() != 0 {
-                            camera::current_seat_y()
-                        } else {
-                            cfg.fp_seat_y
-                        };
-                        ((sy + 0.20) / 0.40).clamp(0.0, 1.0)
+                MenuItem {
+                    id: 41,
+                    label: "Camera Follow Speed",
+                    desc: "How quickly the camera centers behind the car when driving or turning.",
+                    kind: RowKind::Value {
+                        text: format!("{:.0}%", cfg.cam_follow * 100.0),
+                        frac: ((cfg.cam_follow - 0.1) / 1.9).clamp(0.0, 1.0),
                     },
                 },
-            },
-            MenuItem {
-                id: 47,
-                label: "FP Seat Height",
-                desc: "First-Person seat up/down (-15 to +15 cm; auto-saves per car when seated).",
-                kind: RowKind::Value {
-                    text: {
-                        let sz = if camera::current_vehicle_model() != 0 {
-                            camera::current_seat_z()
-                        } else {
-                            cfg.fp_seat_z
-                        };
-                        format!("{:+.0} cm", sz * 100.0)
-                    },
-                    frac: {
-                        let sz = if camera::current_vehicle_model() != 0 {
-                            camera::current_seat_z()
-                        } else {
-                            cfg.fp_seat_z
-                        };
-                        ((sz + 0.15) / 0.30).clamp(0.0, 1.0)
+                MenuItem {
+                    id: 42,
+                    label: "Drift Apex Look",
+                    desc: "Maximum look-to-apex angle toward the corner/drift direction (0 - 40 deg).",
+                    kind: RowKind::Value {
+                        text: format!("{:.0} deg", cfg.cam_apex),
+                        frac: (cfg.cam_apex / 40.0).clamp(0.0, 1.0),
                     },
                 },
-            },
-            MenuItem {
-                id: 48,
-                label: "FP Dynamic Speed FOV",
-                desc: "How much cockpit FOV widens at high speed in First Person mode (0% - 30%).",
-                kind: RowKind::Value {
-                    text: format!("{:.0}%", cfg.fp_fov_boost * 100.0),
-                    frac: (cfg.fp_fov_boost / 0.30).clamp(0.0, 1.0),
-                },
-            },
-            MenuItem {
-                id: 49,
-                label: "FP Base FOV (This Car)",
-                desc: "Per-vehicle First-Person FOV (auto-saves per model; Numpad - / + / * or Del to reset).",
-                kind: RowKind::Value {
-                    text: if camera::current_vehicle_model() == 0 {
-                        "Not in Car".to_string()
-                    } else {
-                        format!("{:.0}%", camera::current_base_fov() * 100.0)
+                MenuItem {
+                    id: 46,
+                    label: "FP Seat Fore / Aft",
+                    desc: "First-Person seat forward/back (-20 to +20 cm; auto-saves per car when seated).",
+                    kind: RowKind::Value {
+                        text: {
+                            let sy = if camera::current_vehicle_model() != 0 {
+                                camera::current_seat_y()
+                            } else {
+                                cfg.fp_seat_y
+                            };
+                            format!("{:+.0} cm", sy * 100.0)
+                        },
+                        frac: {
+                            let sy = if camera::current_vehicle_model() != 0 {
+                                camera::current_seat_y()
+                            } else {
+                                cfg.fp_seat_y
+                            };
+                            ((sy + 0.20) / 0.40).clamp(0.0, 1.0)
+                        },
                     },
-                    frac: ((camera::current_base_fov() - 0.60) / 1.0).clamp(0.0, 1.0),
                 },
-            },
-            MenuItem {
-                id: 79,
-                label: "Cabin Wheel Sync",
-                desc: "Turn the in-game interior steering wheel 1:1 with your physical wheel angle.",
-                kind: RowKind::Toggle(cfg.cabin_wheel_anim),
-            },
-            MenuItem {
-                id: 89,
-                label: "Auto Reverse Camera",
-                desc: "Automatically glance rearward when rolling backward in Reverse gear.",
-                kind: RowKind::Toggle(cfg.auto_reverse_cam),
-            },
-        ],
+                MenuItem {
+                    id: 47,
+                    label: "FP Seat Height",
+                    desc: "First-Person seat up/down (-15 to +15 cm; auto-saves per car when seated).",
+                    kind: RowKind::Value {
+                        text: {
+                            let sz = if camera::current_vehicle_model() != 0 {
+                                camera::current_seat_z()
+                            } else {
+                                cfg.fp_seat_z
+                            };
+                            format!("{:+.0} cm", sz * 100.0)
+                        },
+                        frac: {
+                            let sz = if camera::current_vehicle_model() != 0 {
+                                camera::current_seat_z()
+                            } else {
+                                cfg.fp_seat_z
+                            };
+                            ((sz + 0.15) / 0.30).clamp(0.0, 1.0)
+                        },
+                    },
+                },
+                MenuItem {
+                    id: 144,
+                    label: "Match VODKA FP FOV",
+                    desc: "Start new cars at VODKA's First-Person FOV. Turn OFF to set a separate default car FOV.",
+                    kind: RowKind::Toggle(cfg.fp_fov_match_vodka),
+                },
+            ];
+            if !cfg.fp_fov_match_vodka {
+                v.push(MenuItem {
+                    id: 145,
+                    label: "Default Car FP FOV",
+                    desc: "Baseline First-Person FOV for all cars without a saved override (60 - 125 deg; Del = VODKA).",
+                    kind: RowKind::Value {
+                        text: format!("{def_car_deg:.0} deg"),
+                        frac: ((def_car_deg - fov_min) / fov_span).clamp(0.0, 1.0),
+                    },
+                });
+            }
+            let cur_car_deg = camera::current_car_fov_deg();
+            let car_fov_txt = if camera::current_vehicle_model() == 0 {
+                format!("-- ({def_car_deg:.0} deg)")
+            } else if camera::is_current_fov_custom() {
+                format!("{cur_car_deg:.0} deg")
+            } else if cfg.fp_fov_match_vodka {
+                if vodka_custom {
+                    format!("{cur_car_deg:.0} deg (VODKA)")
+                } else {
+                    format!("{cur_car_deg:.0} deg (Default)")
+                }
+            } else {
+                format!("{cur_car_deg:.0} deg (Def)")
+            };
+            v.extend([
+                MenuItem {
+                    id: 49,
+                    label: "FP Car FOV (This Car)",
+                    desc: "Per-car First-Person FOV in 16:9 degrees (auto-saves per model; Numpad - / + / * or Del to reset).",
+                    kind: RowKind::Value {
+                        text: car_fov_txt,
+                        frac: ((cur_car_deg - fov_min) / fov_span).clamp(0.0, 1.0),
+                    },
+                },
+                MenuItem {
+                    id: 48,
+                    label: "FP Dynamic Speed FOV",
+                    desc: "How much cockpit FOV widens at high speed in First Person mode (0% - 30%).",
+                    kind: RowKind::Value {
+                        text: format!("{:.0}%", cfg.fp_fov_boost * 100.0),
+                        frac: (cfg.fp_fov_boost / 0.30).clamp(0.0, 1.0),
+                    },
+                },
+                MenuItem {
+                    id: 79,
+                    label: "Cabin Wheel Sync",
+                    desc: "Turn the in-game interior steering wheel 1:1 with your physical wheel angle.",
+                    kind: RowKind::Toggle(cfg.cabin_wheel_anim),
+                },
+                MenuItem {
+                    id: 89,
+                    label: "Auto Reverse Camera",
+                    desc: "Automatically glance rearward when rolling backward in Reverse gear.",
+                    kind: RowKind::Toggle(cfg.auto_reverse_cam),
+                },
+            ]);
+            v
+        }
         Page::Hud => vec![
             MenuItem {
                 id: 43,
@@ -1108,20 +1321,20 @@ fn build_items(page: Page, cfg: &Config) -> Vec<MenuItem> {
                 kind: RowKind::Toggle(cfg.hud_ffb_graph),
             },
             MenuItem {
-                id: 81,
-                label: "HUD Theme",
-                desc: "Switch between Obsidian Carbon, Vice Neon, GT3 Pro, or Compact Pill mode.",
-                kind: RowKind::Value {
-                    text: match cfg.hud_theme {
-                        1 => "Vice Neon",
-                        2 => "GT3 Pro",
-                        3 => "Compact Pill",
-                        _ => "Obsidian",
-                    }
-                    .to_string(),
-                    frac: (cfg.hud_theme.min(3) as f32) / 3.0,
-                },
-            },
+           id: 81,
+           label: "HUD Theme",
+           desc: "Switch between Obsidian Carbon, Vice Neon, GT3 Pro, or Compact Pill mode.",
+           kind: RowKind::Value {
+               text: match cfg.hud_theme {
+                   1 => "Vice Neon",
+                   2 => "GT3 Pro",
+                   3 => "Compact Pill",
+                   _ => "Obsidian",
+               }
+               .to_string(),
+               frac: (cfg.hud_theme.min(3) as f32) / 3.0,
+           },
+       },
             MenuItem {
                 id: 82,
                 label: "HUD Drift & 0-100 Timer",
@@ -1150,22 +1363,22 @@ fn build_items(page: Page, cfg: &Config) -> Vec<MenuItem> {
                 },
             },
             MenuItem {
-                id: 77,
-                label: "HUD Position",
-                desc: "Move the speedometer cluster around the screen.",
-                kind: RowKind::Value {
-                    text: match cfg.hud_pos {
-                        1 => "Bottom-Left",
-                        2 => "Top-Right",
-                        3 => "Top-Left",
-                        4 => "Bottom-Center",
-                        5 => "Top-Center",
-                        _ => "Bottom-Right",
-                    }
-                    .to_string(),
-                    frac: (cfg.hud_pos.min(5) as f32) / 5.0,
-                },
-            },
+           id: 77,
+           label: "HUD Position",
+           desc: "Move the speedometer cluster around the screen.",
+           kind: RowKind::Value {
+               text: match cfg.hud_pos {
+                   1 => "Bottom-Left",
+                   2 => "Top-Right",
+                   3 => "Top-Left",
+                   4 => "Bottom-Center",
+                   5 => "Top-Center",
+                   _ => "Bottom-Right",
+               }
+               .to_string(),
+               frac: (cfg.hud_pos.min(5) as f32) / 5.0,
+           },
+       },
             MenuItem {
                 id: 78,
                 label: "HUD Opacity",
@@ -1223,7 +1436,7 @@ fn build_items(page: Page, cfg: &Config) -> Vec<MenuItem> {
                 MenuItem {
                     id: 52,
                     label: "Calibrate Pedals (Wizard)",
-                    desc: "Release pedals -> floor Gas, Brake & Clutch -> auto-saves range, polarity & deadzone.",
+                    desc: "Release inputs -> floor Pedals & pull Handbrake -> auto-saves range, polarity & deadzone.",
                     kind: RowKind::Action,
                 },
                 MenuItem {
@@ -1512,9 +1725,9 @@ fn activate_item(item: &MenuItem, lr: i32, enter: bool, del: bool) {
             }
         }
         81 => if enter || lr != 0 {
-            let d = if lr < 0 { 3u8 } else { 1u8 };
-            update_config(|c| c.hud_theme = (c.hud_theme + d) % 4);
-        }
+       let d = if lr < 0 { 3u8 } else { 1u8 };
+       update_config(|c| c.hud_theme = (c.hud_theme + d) % 4);
+   }
         82 => if enter || lr != 0 { update_config(|c| c.hud_perf = !c.hud_perf); }
         83 => if enter || lr != 0 { update_config(|c| c.auto_class_ffb = !c.auto_class_ffb); }
         38 => if enter || lr != 0 { update_config(|c| c.hill_hold = !c.hill_hold); }
@@ -1557,6 +1770,10 @@ fn activate_item(item: &MenuItem, lr: i32, enter: bool, del: bool) {
                 def.bind_zone_b = cur.bind_zone_b;
                 def.bind_auto_reverse = cur.bind_auto_reverse;
                 def.bind_gears = cur.bind_gears;
+                def.calib_gas = cur.calib_gas;
+                def.calib_brake = cur.calib_brake;
+                def.calib_clutch = cur.calib_clutch;
+                def.calib_handbrake = cur.calib_handbrake;
                 def.veh_cams = cur.veh_cams.clone();
                 def.veh_ffb = cur.veh_ffb.clone();
                 def.veh_drive = cur.veh_drive.clone();
@@ -1664,13 +1881,13 @@ fn activate_item(item: &MenuItem, lr: i32, enter: bool, del: bool) {
         76 => if enter || lr != 0 { update_config(|c| c.hud_g_meter = !c.hud_g_meter); }
         80 => if enter || lr != 0 { update_config(|c| c.hud_ffb_graph = !c.hud_ffb_graph); }
         77 => if enter || lr != 0 {
-            let d = if lr < 0 { 5u8 } else { 1u8 };
-            update_config(|c| {
-                c.hud_pos = (c.hud_pos + d) % 6;
-                c.hud_custom_x = -1;
-                c.hud_custom_y = -1;
-            });
-        }
+       let d = if lr < 0 { 5u8 } else { 1u8 };
+       update_config(|c| {
+           c.hud_pos = (c.hud_pos + d) % 6;
+           c.hud_custom_x = -1;
+           c.hud_custom_y = -1;
+       });
+   }
         78 => if lr != 0 { update_config(|c| c.hud_alpha = (c.hud_alpha + lr as f32 * 0.05).clamp(0.40, 1.0)); }
         85 => if lr != 0 { update_config(|c| c.hud_scale = (c.hud_scale + lr as f32 * 0.05).clamp(0.75, 1.50)); }
         86 => if enter || lr != 0 { update_config(|c| c.hud_stats = !c.hud_stats); }
@@ -1744,11 +1961,35 @@ fn activate_item(item: &MenuItem, lr: i32, enter: bool, del: bool) {
             }
         }
         48 => if lr != 0 { update_config(|c| c.fp_fov_boost = (c.fp_fov_boost + lr as f32 * 0.02).clamp(0.0, 0.30)); }
+        144 => if enter || lr != 0 {
+            update_config(|c| {
+                c.fp_fov_match_vodka = !c.fp_fov_match_vodka;
+                if !c.fp_fov_match_vodka && c.fp_car_fov < crate::config::FP_FOV_MIN_DEG {
+                    c.fp_car_fov = crate::config::runner_fp_fov().0;
+                }
+            });
+            crate::config::request_save();
+        }
+        145 => {
+            if del {
+                update_config(|c| c.fp_car_fov = crate::config::runner_fp_fov().0);
+                crate::config::request_save();
+            } else if lr != 0 {
+                update_config(|c| {
+                    let cur = crate::config::default_car_fp_fov_deg(c);
+                    c.fp_car_fov = (cur + lr as f32).clamp(
+                        crate::config::FP_FOV_MIN_DEG,
+                        crate::config::FP_FOV_MAX_DEG,
+                    );
+                });
+                crate::config::request_save();
+            }
+        }
         49 => {
             if del {
                 camera::reset_current_fov();
             } else if lr != 0 {
-                camera::adjust_current_fov(lr as f32 * 0.02);
+                camera::adjust_current_fov(lr as f32);
             }
         }
         50 => {
@@ -1873,11 +2114,17 @@ fn set_item_frac(item_id: i32, frac: f32) {
             }
         }
         48 => update_config(|c| c.fp_fov_boost = (t * 0.30 * 50.0).round() / 50.0),
+        145 => {
+            let span = crate::config::FP_FOV_MAX_DEG - crate::config::FP_FOV_MIN_DEG;
+            let next = (crate::config::FP_FOV_MIN_DEG + t * span).round();
+            update_config(|c| c.fp_car_fov = next);
+            crate::config::request_save();
+        }
         49 => {
-            let model = camera::current_vehicle_model();
-            if model != 0 {
-                let next = ((0.60 + t * 1.0) * 50.0).round() / 50.0;
-                camera::adjust_current_fov(next - camera::current_base_fov());
+            if camera::current_vehicle_model() != 0 {
+                let span = crate::config::FP_FOV_MAX_DEG - crate::config::FP_FOV_MIN_DEG;
+                let next = (crate::config::FP_FOV_MIN_DEG + t * span).round();
+                camera::set_current_car_fov_deg(next);
             }
         }
         60 => update_config(|c| c.drift_assist = (t * 20.0).round() / 20.0),
@@ -2367,8 +2614,55 @@ fn draw_menu_canvas(cv: &mut Canvas) {
     }
 }
 
+#[link(name = "user32")]
+unsafe extern "system" {
+    fn ClipCursor(lp_rect: *const RECT) -> i32;
+}
+
+unsafe extern "system" fn catcher_wnd_proc(
+    hwnd: HWND,
+    msg: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    match msg {
+        WM_PAINT => {
+            let mut ps = PAINTSTRUCT::default();
+            let hdc = unsafe { BeginPaint(hwnd, &mut ps) };
+            let mut rc = RECT::default();
+            unsafe { let _ = GetClientRect(hwnd, &mut rc); }
+            fill_rect(hdc, 0, 0, rc.right, rc.bottom, 0x000000);
+            unsafe { let _ = EndPaint(hwnd, &ps); }
+            LRESULT(0)
+        }
+        WM_LBUTTONDOWN | WM_LBUTTONUP | WM_MOUSEMOVE => LRESULT(0),
+        WM_MOUSEWHEEL => {
+            let delta = ((wparam.0 >> 16) & 0xFFFF) as i16;
+            if delta > 0 {
+                LL_UP.store(true, Relaxed);
+            } else if delta < 0 {
+                LL_DN.store(true, Relaxed);
+            }
+            LRESULT(0)
+        }
+        WM_RBUTTONDOWN => {
+            let page = Page::from_i32(PAGE_ID.load(Relaxed));
+            if LEARN_MODE.lock().ok().is_some_and(|g| g.is_some()) {
+                cancel_learn();
+            } else if page != Page::Main {
+                open_page(Page::Main);
+            } else {
+                MENU_OPEN.store(false, Relaxed);
+            }
+            LRESULT(0)
+        }
+        _ => unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) },
+    }
+}
+
 unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
     match msg {
+        WM_MOUSEACTIVATE_MSG => LRESULT(MA_NOACTIVATE_RES),
         WM_PAINT => {
             let mut ps = PAINTSTRUCT::default();
             let hdc = unsafe { BeginPaint(hwnd, &mut ps) };
@@ -2381,6 +2675,15 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
                 cv.present(hdc);
             }
             unsafe { let _ = EndPaint(hwnd, &ps); }
+            LRESULT(0)
+        }
+        WM_MOUSEWHEEL => {
+            let delta = ((wparam.0 >> 16) & 0xFFFF) as i16;
+            if delta > 0 {
+                LL_UP.store(true, Relaxed);
+            } else if delta < 0 {
+                LL_DN.store(true, Relaxed);
+            }
             LRESULT(0)
         }
         WM_LBUTTONDOWN => {
@@ -2425,11 +2728,47 @@ pub fn run_menu_thread(stop: &'static AtomicBool) {
     let Ok(hinst) = (unsafe { GetModuleHandleW(None) }) else {
         return;
     };
+    let arrow = unsafe { LoadCursorW(None, IDC_ARROW) }.unwrap_or_default();
+    let catcher_cls = to_wide("WheelFFBCatcherClass");
+    let catcher_wc = WNDCLASSW {
+        lpfnWndProc: Some(catcher_wnd_proc),
+        hInstance: HINSTANCE(hinst.0),
+        hCursor: arrow,
+        lpszClassName: PCWSTR(catcher_cls.as_ptr()),
+        ..Default::default()
+    };
+    unsafe { RegisterClassW(&catcher_wc) };
+
+    let sw = unsafe { GetSystemMetrics(SM_CXSCREEN) }.max(800);
+    let sh = unsafe { GetSystemMetrics(SM_CYSCREEN) }.max(600);
+    let catcher_title = to_wide("WheelFFB Backdrop");
+    let Ok(catcher_hwnd) = (unsafe {
+        CreateWindowExW(
+            WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_LAYERED,
+            PCWSTR(catcher_cls.as_ptr()),
+            PCWSTR(catcher_title.as_ptr()),
+            WS_POPUP,
+            0,
+            0,
+            sw,
+            sh,
+            None,
+            None,
+            Some(HINSTANCE(hinst.0)),
+            None,
+        )
+    }) else {
+        return;
+    };
+    unsafe {
+        let _ = SetLayeredWindowAttributes(catcher_hwnd, COLORREF(0), 1, LWA_ALPHA);
+    }
+
     let cls_name = to_wide("WheelFFBMenuClass");
     let wc = WNDCLASSW {
         lpfnWndProc: Some(wnd_proc),
         hInstance: HINSTANCE(hinst.0),
-        hCursor: unsafe { LoadCursorW(None, IDC_ARROW) }.unwrap_or_default(),
+        hCursor: arrow,
         lpszClassName: PCWSTR(cls_name.as_ptr()),
         ..Default::default()
     };
@@ -2438,7 +2777,7 @@ pub fn run_menu_thread(stop: &'static AtomicBool) {
     let title = to_wide("WheelFFB Settings");
     let Ok(hwnd) = (unsafe {
         CreateWindowExW(
-            WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_LAYERED,
+            WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_LAYERED | WS_EX_NOACTIVATE,
             PCWSTR(cls_name.as_ptr()),
             PCWSTR(title.as_ptr()),
             WS_POPUP,
@@ -2460,7 +2799,17 @@ pub fn run_menu_thread(stop: &'static AtomicBool) {
         let _ = SetLayeredWindowAttributes(hwnd, COLORREF(0), 242, LWA_ALPHA);
     }
 
-    let mut kb_hook: Option<windows::Win32::UI::WindowsAndMessaging::HHOOK> = None;
+    let mut saved_raw_mouse: Option<RawInputDev> = None;
+    let mut raw_mouse_redirected = false;
+    let mut kb_hook: Option<windows::Win32::UI::WindowsAndMessaging::HHOOK> = unsafe {
+        SetWindowsHookExW(
+            WH_KEYBOARD_LL,
+            Some(ll_kb_proc),
+            Some(HINSTANCE(hinst.0)),
+            0,
+        )
+        .ok()
+    };
 
     let mut prev_f8 = false;
     let mut prev_up = false;
@@ -2479,42 +2828,76 @@ pub fn run_menu_thread(stop: &'static AtomicBool) {
 
     while !stop.load(Relaxed) {
         let down = |vk: u16| -> bool { unsafe { (GetAsyncKeyState(vk as i32) as u16 & 0x8000) != 0 } };
-        let f8 = (MENU_OPEN.load(Relaxed) || is_our_process_foreground()) && down(VK_F8.0);
-        if f8 && !prev_f8 {
+        let f8_edge = if kb_hook.is_some() {
+            LL_F8.swap(false, Relaxed)
+        } else {
+            let f8 = (MENU_OPEN.load(Relaxed) || is_our_process_foreground()) && down(VK_F8.0);
+            let edge = f8 && !prev_f8;
+            prev_f8 = f8;
+            edge
+        };
+        if f8_edge {
             let now_open = !MENU_OPEN.load(Relaxed);
             MENU_OPEN.store(now_open, Relaxed);
         }
-        prev_f8 = f8;
 
         let open = MENU_OPEN.load(Relaxed);
         if open != was_open {
             unsafe {
                 if open {
                     if kb_hook.is_none() {
-                        if let Ok(hh) = SetWindowsHookExW(
+                        kb_hook = SetWindowsHookExW(
                             WH_KEYBOARD_LL,
                             Some(ll_kb_proc),
                             Some(HINSTANCE(hinst.0)),
                             0,
-                        ) {
-                            kb_hook = Some(hh);
-                        }
+                        )
+                        .ok();
                     }
                     for f in [&LL_UP, &LL_DN, &LL_LT, &LL_RT, &LL_ENT, &LL_BKS, &LL_DEL, &LL_PGU, &LL_PGD] {
                         f.store(false, Relaxed);
                     }
                     let fg = GetForegroundWindow();
-                    if fg != hwnd && !fg.0.is_null() {
+                    if fg != hwnd && fg != catcher_hwnd && !fg.0.is_null() {
                         prev_fg = Some(fg);
                     }
-                    let _ = ShowWindow(hwnd, SW_SHOW);
-                    let _ = SetForegroundWindow(hwnd);
+                    let _ = ShowWindow(catcher_hwnd, SW_SHOW);
+                    let _ = SetForegroundWindow(catcher_hwnd);
+                    let _ = ClipCursor(std::ptr::null());
+                    if !raw_mouse_redirected {
+                        saved_raw_mouse = redirect_mouse_raw_input_to(catcher_hwnd);
+                        raw_mouse_redirected = true;
+                    }
+                    let _ = ShowWindow(hwnd, SW_SHOWNA);
+                    let _ = SetWindowPos(
+                        hwnd,
+                        Some(HWND_TOPMOST),
+                        0,
+                        0,
+                        0,
+                        0,
+                        SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+                    );
+                    let hud_raw = crate::hud::HUD_HWND.load(Relaxed);
+                    if hud_raw != 0 {
+                        let _ = SetWindowPos(
+                            HWND(hud_raw as *mut c_void),
+                            Some(HWND_TOPMOST),
+                            0,
+                            0,
+                            0,
+                            0,
+                            SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+                        );
+                    }
                     let _ = InvalidateRect(Some(hwnd), None, false);
                 } else {
-                    if let Some(hh) = kb_hook.take() {
-                        let _ = UnhookWindowsHookEx(hh);
+                    if raw_mouse_redirected {
+                        restore_mouse_raw_input(saved_raw_mouse.take());
+                        raw_mouse_redirected = false;
                     }
                     let _ = ShowWindow(hwnd, SW_HIDE);
+                    let _ = ShowWindow(catcher_hwnd, SW_HIDE);
                     cancel_learn();
                     if let Some(fg) = prev_fg.take() {
                         let _ = SetForegroundWindow(fg);
@@ -2598,7 +2981,18 @@ pub fn run_menu_thread(stop: &'static AtomicBool) {
 
             paint_tick = paint_tick.wrapping_add(1);
             if paint_tick % 3 == 0 {
-                unsafe { let _ = InvalidateRect(Some(hwnd), None, false); }
+                unsafe {
+                    // If our game process is active (user hasn't Alt-Tabbed out) and Vodka stole
+                    // foreground from `catcher_hwnd`, reclaim foreground + raw mouse sink!
+                    if is_our_process_foreground() && GetForegroundWindow() != catcher_hwnd {
+                        let _ = SetForegroundWindow(catcher_hwnd);
+                    }
+                    let _ = ClipCursor(std::ptr::null());
+                    if raw_mouse_redirected {
+                        ensure_mouse_raw_input_redirected(catcher_hwnd, &mut saved_raw_mouse);
+                    }
+                    let _ = InvalidateRect(Some(hwnd), None, false);
+                }
             }
         }
 
@@ -2610,6 +3004,9 @@ pub fn run_menu_thread(stop: &'static AtomicBool) {
             }
         }
         std::thread::sleep(Duration::from_millis(16));
+    }
+    if raw_mouse_redirected {
+        restore_mouse_raw_input(saved_raw_mouse.take());
     }
     if let Some(hh) = kb_hook.take() {
         unsafe { let _ = UnhookWindowsHookEx(hh); }

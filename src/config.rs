@@ -2,10 +2,10 @@
 
 use std::collections::BTreeMap;
 use std::io::ErrorKind;
-use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering::Relaxed};
 use std::sync::{Arc, Mutex, OnceLock};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum CameraFollowMode {
@@ -243,6 +243,8 @@ pub struct Config {
     pub fp_seat_y: f32,
     pub fp_seat_z: f32,
     pub fp_fov_boost: f32,
+    pub fp_fov_match_vodka: bool,
+    pub fp_car_fov: f32,
     pub hud_enabled: bool,
     pub hud_mph: bool,
     pub hud_telemetry: bool,
@@ -295,6 +297,7 @@ pub struct Config {
     pub calib_gas: Option<(i32, i32, f32)>,
     pub calib_brake: Option<(i32, i32, f32)>,
     pub calib_clutch: Option<(i32, i32, f32)>,
+    pub calib_handbrake: Option<(i32, i32, f32)>,
     // H-shifter gears 1..=6 and reverse (index 0 = R, 1..=6 = 1st..6th)
     pub bind_gears: [Option<ButtonBind>; 7],
     pub veh_cams: BTreeMap<u64, VehCamPreset>,
@@ -369,6 +372,8 @@ impl Default for Config {
             fp_seat_y: 0.0,
             fp_seat_z: 0.0,
             fp_fov_boost: 0.15,
+            fp_fov_match_vodka: true,
+            fp_car_fov: 0.0,
             hud_enabled: true,
             hud_mph: false,
             hud_telemetry: true,
@@ -419,6 +424,7 @@ impl Default for Config {
             calib_gas: None,
             calib_brake: None,
             calib_clutch: None,
+            calib_handbrake: None,
             bind_gears: [None; 7],
             veh_cams: BTreeMap::new(),
             veh_ffb: BTreeMap::new(),
@@ -473,6 +479,288 @@ pub fn flush_pending_save(force: bool) {
     }
 }
 
+pub const FP_FOV_MIN_DEG: f32 = 60.0;
+pub const FP_FOV_MAX_DEG: f32 = 125.0;
+/// GTA VI's native 54 deg vertical First-Person FOV expressed as horizontal 16:9 degrees (~84.3 deg).
+pub const DEFAULT_RUNNER_FP_FOV_DEG: f32 = 84.0;
+
+static RUNNER_FOV_DEG_BITS: AtomicU32 = AtomicU32::new(0x42a8_0000); // 84.0f32
+static RUNNER_FOV_IS_CUSTOM: AtomicBool = AtomicBool::new(false);
+static RUNNER_INI_CACHE: Mutex<Option<(PathBuf, Option<SystemTime>, Instant)>> = Mutex::new(None);
+
+/// Returns `(vodka_fov_deg, is_explicitly_set_in_vodka)`.
+pub fn runner_fp_fov() -> (f32, bool) {
+    let deg = f32::from_bits(RUNNER_FOV_DEG_BITS.load(Relaxed));
+    let clean = if deg.is_finite() && (FP_FOV_MIN_DEG..=FP_FOV_MAX_DEG).contains(&deg) {
+        deg
+    } else {
+        DEFAULT_RUNNER_FP_FOV_DEG
+    };
+    (clean, RUNNER_FOV_IS_CUSTOM.load(Relaxed))
+}
+
+/// Baseline First-Person FOV (in 16:9 horizontal degrees) for cars without a saved per-car override.
+pub fn default_car_fp_fov_deg(cfg: &Config) -> f32 {
+    let (runner_deg, _) = runner_fp_fov();
+    if cfg.fp_fov_match_vodka || cfg.fp_car_fov < FP_FOV_MIN_DEG {
+        runner_deg
+    } else {
+        cfg.fp_car_fov.round().clamp(FP_FOV_MIN_DEG, FP_FOV_MAX_DEG)
+    }
+}
+
+fn parse_runner_fov_from_text(text: &str) -> Option<(f32, bool)> {
+    let mut saw_picture_or_key = false;
+    let mut result = (DEFAULT_RUNNER_FP_FOV_DEG, false);
+    for raw in text.lines() {
+        let line = raw.split([';', '#']).next().unwrap_or("").trim();
+        if line.eq_ignore_ascii_case("[picture]") {
+            saw_picture_or_key = true;
+            continue;
+        }
+        let Some((k, v)) = line.split_once('=') else { continue };
+        if k.trim().eq_ignore_ascii_case("first_person_fov") {
+            saw_picture_or_key = true;
+            let val = v.trim();
+            if val.eq_ignore_ascii_case("default") || val.is_empty() {
+                result = (DEFAULT_RUNNER_FP_FOV_DEG, false);
+            } else if let Ok(deg) = val.parse::<f32>()
+                && deg.is_finite()
+                && (55.0..=135.0).contains(&deg)
+            {
+                result = (deg.round().clamp(FP_FOV_MIN_DEG, FP_FOV_MAX_DEG), true);
+            }
+        }
+    }
+    saw_picture_or_key.then_some(result)
+}
+
+static CUSTOM_RUNNER_INI: Mutex<Option<PathBuf>> = Mutex::new(None);
+
+pub fn runner_settings_path() -> Option<PathBuf> {
+    RUNNER_INI_CACHE
+        .lock()
+        .ok()
+        .and_then(|g| g.as_ref().map(|(p, _, _)| p.clone()))
+        .filter(|p| !p.as_os_str().is_empty())
+}
+
+fn push_ancestors(start: &Path, roots: &mut Vec<PathBuf>) {
+    let mut cur = Some(start);
+    while let Some(p) = cur {
+        if p.parent().is_none() {
+            break; // skip bare drive root like `G:\`
+        }
+        if !roots.iter().any(|r| r == p) {
+            roots.push(p.to_path_buf());
+        }
+        cur = p.parent();
+    }
+}
+
+fn push_data_dir_candidates(data_dir: &Path, out: &mut Vec<PathBuf>) {
+    out.push(data_dir.join("settings.ini"));
+    if let Ok(entries) = std::fs::read_dir(data_dir) {
+        for e in entries.flatten().take(32) {
+            let p = e.path();
+            if p.is_dir() {
+                // Covers title-hash folders like `...\Vodka\data\7952987A\settings.ini`
+                out.push(p.join("settings.ini"));
+            }
+        }
+    }
+}
+
+fn push_settings_candidates_under(root: &Path, out: &mut Vec<PathBuf>) {
+    out.push(root.join("settings.ini"));
+    for sub in ["profile", "saves", "larp", "vodka", "Vodka", "Larp"] {
+        let s = root.join(sub);
+        out.push(s.join("settings.ini"));
+        push_data_dir_candidates(&s.join("data"), out);
+    }
+    push_data_dir_candidates(&root.join("data"), out);
+
+    if let Ok(entries) = std::fs::read_dir(root) {
+        for e in entries.flatten().take(32) {
+            let p = e.path();
+            if !p.is_dir() {
+                continue;
+            }
+            let name = e.file_name().to_string_lossy().to_ascii_lowercase();
+            if matches!(name.as_str(), "target" | ".git" | "src" | "crates" | "node_modules") {
+                continue;
+            }
+            out.push(p.join("settings.ini"));
+            push_data_dir_candidates(&p.join("data"), out);
+        }
+    }
+}
+
+fn discover_runner_settings_ini() -> Option<(PathBuf, Option<SystemTime>, (f32, bool))> {
+    let mut candidates: Vec<PathBuf> = Vec::new();
+    let mut roots: Vec<PathBuf> = Vec::new();
+
+    if let Ok(g) = CUSTOM_RUNNER_INI.lock()
+        && let Some(ref custom) = *g
+    {
+        if custom.extension().is_some_and(|e| e.eq_ignore_ascii_case("ini")) {
+            candidates.push(custom.clone());
+        } else {
+            candidates.push(custom.join("settings.ini"));
+            push_data_dir_candidates(custom, &mut candidates);
+        }
+    }
+
+    for (k, val) in std::env::vars() {
+        let ku = k.to_ascii_uppercase();
+        if ku.starts_with("LARP_") || ku.starts_with("VODKA_") {
+            let p = PathBuf::from(val.trim().trim_matches('"'));
+            if p.extension().is_some_and(|e| e.eq_ignore_ascii_case("ini")) {
+                candidates.push(p);
+            } else if p.exists() {
+                let dir = if p.is_file() { p.parent().unwrap_or(&p) } else { p.as_path() };
+                push_data_dir_candidates(dir, &mut candidates);
+                push_ancestors(dir, &mut roots);
+            }
+        }
+    }
+
+    // Check paths passed on vodka.exe's command line (game dir, data dir, --settings, etc.).
+    for arg in std::env::args_os().skip(1) {
+        let s = arg.to_string_lossy();
+        let cleaned = s.trim().trim_matches('"');
+        let path_part = cleaned.split_once('=').map_or(cleaned, |(_, rhs)| rhs.trim_matches('"'));
+        let p = PathBuf::from(path_part);
+        if p.extension().is_some_and(|e| e.eq_ignore_ascii_case("ini")) && p.is_file() {
+            candidates.push(p);
+        } else if p.exists() {
+            let dir = if p.is_file() { p.parent().unwrap_or(&p) } else { p.as_path() };
+            push_data_dir_candidates(dir, &mut candidates);
+            push_ancestors(dir, &mut roots);
+        }
+    }
+
+    if let Some(ini_dir) = INI_DIR.get() {
+        push_ancestors(ini_dir.as_path(), &mut roots);
+    }
+    if let Ok(exe) = std::env::current_exe()
+        && let Some(p) = exe.parent()
+    {
+        push_ancestors(p, &mut roots);
+    }
+    if let Ok(cwd) = std::env::current_dir() {
+        push_ancestors(&cwd, &mut roots);
+    }
+    for env_dir in ["LOCALAPPDATA", "APPDATA"] {
+        if let Ok(base) = std::env::var(env_dir) {
+            let b = PathBuf::from(base);
+            if let Ok(entries) = std::fs::read_dir(&b) {
+                for e in entries.flatten() {
+                    let name = e.file_name().to_string_lossy().to_ascii_lowercase();
+                    if (name.contains("vodka") || name.contains("larp")) && e.path().is_dir() {
+                        roots.push(e.path());
+                    }
+                }
+            }
+        }
+    }
+
+    for r in &roots {
+        push_settings_candidates_under(r, &mut candidates);
+    }
+
+    let mut best: Option<(PathBuf, Option<SystemTime>, (f32, bool))> = None;
+    for path in candidates {
+        let Ok(meta) = std::fs::metadata(&path) else { continue };
+        if !meta.is_file() {
+            continue;
+        }
+        let Ok(text) = std::fs::read_to_string(&path) else { continue };
+        let Some(parsed) = parse_runner_fov_from_text(&text) else { continue };
+        let mtime = meta.modified().ok();
+        let is_newer = match (&best, mtime) {
+            (None, _) => true,
+            (Some((_, None, _)), Some(_)) => true,
+            (Some((_, Some(prev_t), _)), Some(cur_t)) => cur_t > *prev_t,
+            _ => false,
+        };
+        if is_newer {
+            best = Some((path, mtime, parsed));
+        }
+    }
+    best
+}
+
+/// Refreshes VODKA's `first_person_fov` from env / `settings.ini`.
+/// Returns `Some((deg, is_custom, source_path))` whenever the detected value changes.
+pub fn refresh_runner_fp_fov() -> Option<(f32, bool, PathBuf)> {
+    let apply = |deg: f32, is_custom: bool, src: PathBuf| -> Option<(f32, bool, PathBuf)> {
+        let prev_deg = f32::from_bits(RUNNER_FOV_DEG_BITS.swap(deg.to_bits(), Relaxed));
+        let prev_cust = RUNNER_FOV_IS_CUSTOM.swap(is_custom, Relaxed);
+        if (prev_deg - deg).abs() > 0.05 || prev_cust != is_custom {
+            Some((deg, is_custom, src))
+        } else {
+            None
+        }
+    };
+
+    if let Ok(env_v) = std::env::var("LARP_FIRST_PERSON_FOV") {
+        let s = env_v.trim();
+        if s.eq_ignore_ascii_case("default") {
+            return apply(DEFAULT_RUNNER_FP_FOV_DEG, false, PathBuf::from("env:LARP_FIRST_PERSON_FOV"));
+        } else if let Ok(deg) = s.parse::<f32>()
+            && deg.is_finite()
+            && (55.0..=135.0).contains(&deg)
+        {
+            return apply(
+                deg.round().clamp(FP_FOV_MIN_DEG, FP_FOV_MAX_DEG),
+                true,
+                PathBuf::from("env:LARP_FIRST_PERSON_FOV"),
+            );
+        }
+    }
+
+    let mut guard = RUNNER_INI_CACHE.lock().ok()?;
+    if let Some((ref path, ref mut last_mtime, ref mut last_scan)) = *guard {
+        if let Ok(meta) = std::fs::metadata(path) {
+            let cur_mtime = meta.modified().ok();
+            if cur_mtime != *last_mtime {
+                *last_mtime = cur_mtime;
+                *last_scan = Instant::now();
+                if let Ok(text) = std::fs::read_to_string(path)
+                    && let Some((deg, cust)) = parse_runner_fov_from_text(&text)
+                {
+                    return apply(deg, cust, path.clone());
+                }
+            }
+            return None;
+        }
+        if last_scan.elapsed() < Duration::from_secs(10) {
+            return None;
+        }
+    }
+
+    if let Some((path, mtime, (deg, cust))) = discover_runner_settings_ini() {
+        *guard = Some((path.clone(), mtime, Instant::now()));
+        return apply(deg, cust, path);
+    } else {
+        *guard = Some((PathBuf::new(), None, Instant::now()));
+    }
+    None
+}
+
+fn normalize_loaded_veh_fov(raw_fov: f32, runner_deg: f32) -> f32 {
+    if !raw_fov.is_finite() || raw_fov <= 0.05 || (raw_fov - 1.0).abs() < 0.005 {
+        0.0
+    } else if raw_fov <= 3.0 {
+        let mult = raw_fov.clamp(0.60, 1.60);
+        let half_tan = (runner_deg.to_radians() * 0.5).tan() * mult;
+        (2.0 * half_tan.atan()).to_degrees().round().clamp(FP_FOV_MIN_DEG, FP_FOV_MAX_DEG)
+    } else {
+        raw_fov.round().clamp(FP_FOV_MIN_DEG, FP_FOV_MAX_DEG)
+    }
+}
+
 pub fn get_veh_cam(model: u64) -> VehCamPreset {
     let cfg = get_config();
     if model != 0 {
@@ -481,7 +769,7 @@ pub fn get_veh_cam(model: u64) -> VehCamPreset {
         }
     }
     VehCamPreset {
-        fov: 1.0,
+        fov: 0.0,
         seat_y: cfg.fp_seat_y,
         seat_z: cfg.fp_seat_z,
     }
@@ -491,13 +779,18 @@ pub fn set_veh_cam(model: u64, preset: VehCamPreset) {
     if model == 0 {
         return;
     }
+    let clean_fov = if !preset.fov.is_finite() || preset.fov < FP_FOV_MIN_DEG * 0.5 {
+        0.0
+    } else {
+        preset.fov.round().clamp(FP_FOV_MIN_DEG, FP_FOV_MAX_DEG)
+    };
     let clamped = VehCamPreset {
-        fov: preset.fov.clamp(0.60, 1.60),
+        fov: clean_fov,
         seat_y: preset.seat_y.clamp(-0.20, 0.20),
         seat_z: preset.seat_z.clamp(-0.15, 0.15),
     };
     update_config(|cfg| {
-        let is_default = (clamped.fov - 1.0).abs() < 0.005
+        let is_default = clamped.fov == 0.0
             && (clamped.seat_y - cfg.fp_seat_y).abs() < 0.005
             && (clamped.seat_z - cfg.fp_seat_z).abs() < 0.005;
         if is_default {
@@ -511,6 +804,8 @@ pub fn set_veh_cam(model: u64, preset: VehCamPreset) {
 
 pub fn load_from_dir(dir: PathBuf) -> Config {
     let _ = INI_DIR.set(dir.clone());
+    let _ = refresh_runner_fp_fov();
+    let (runner_deg, _) = runner_fp_fov();
     let ini_path = dir.join("WheelFFB.ini");
     let mut cfg = Config::default();
 
@@ -585,6 +880,22 @@ pub fn load_from_dir(dir: PathBuf) -> Config {
                 "fp_seat_y" => if let Ok(n) = v.parse::<f32>() { cfg.fp_seat_y = n.clamp(-0.20, 0.20); },
                 "fp_seat_z" => if let Ok(n) = v.parse::<f32>() { cfg.fp_seat_z = n.clamp(-0.15, 0.15); },
                 "fp_fov_boost" => if let Ok(n) = v.parse::<f32>() { cfg.fp_fov_boost = n.clamp(0.0, 0.30); },
+                "vodka_settings_path" | "runner_settings_path" => {
+                    let p = PathBuf::from(v.trim_matches('"'));
+                    if !p.as_os_str().is_empty() {
+                        if let Ok(mut g) = CUSTOM_RUNNER_INI.lock() {
+                            *g = Some(p);
+                        }
+                        if let Ok(mut cache) = RUNNER_INI_CACHE.lock() {
+                            *cache = None;
+                        }
+                        let _ = refresh_runner_fp_fov();
+                    }
+                }
+                "fp_fov_match_vodka" => cfg.fp_fov_match_vodka = matches!(v, "1" | "true" | "on"),
+                "fp_car_fov" => if let Ok(n) = v.parse::<f32>() {
+                    cfg.fp_car_fov = if n < 1.0 { 0.0 } else { n.round().clamp(FP_FOV_MIN_DEG, FP_FOV_MAX_DEG) };
+                },
                 "hud_enabled" => cfg.hud_enabled = matches!(v, "1" | "true" | "on"),
                 "hud_mph" => cfg.hud_mph = matches!(v, "1" | "true" | "on" | "mph"),
                 "hud_telemetry" => cfg.hud_telemetry = matches!(v, "1" | "true" | "on"),
@@ -596,8 +907,8 @@ pub fn load_from_dir(dir: PathBuf) -> Config {
                 "hud_g_meter" => cfg.hud_g_meter = matches!(v, "1" | "true" | "on"),
                 "hud_ffb_graph" => cfg.hud_ffb_graph = matches!(v, "1" | "true" | "on"),
                 "hud_perf" => cfg.hud_perf = matches!(v, "1" | "true" | "on"),
-                "hud_theme" => if let Ok(n) = v.parse::<u8>() { cfg.hud_theme = n.min(3); },
-                "hud_pos" => if let Ok(n) = v.parse::<u8>() { cfg.hud_pos = n.min(5); },
+                "hud_theme" => if let Ok(n) = v.parse::<u8>() { cfg.hud_theme = if n >= 4 { 0 } else { n }; },
+             "hud_pos" => if let Ok(n) = v.parse::<u8>() { cfg.hud_pos = if n >= 6 { 0 } else { n }; },
                 "hud_alpha" => if let Ok(n) = v.parse::<f32>() { cfg.hud_alpha = n.clamp(0.40, 1.0); },
                 "shift_pulse" => cfg.shift_pulse = matches!(v, "1" | "true" | "on"),
                 "freewheel" => cfg.freewheel = matches!(v, "1" | "true" | "on"),
@@ -635,6 +946,7 @@ pub fn load_from_dir(dir: PathBuf) -> Config {
                 "calib_gas" => cfg.calib_gas = parse_calib(v),
                 "calib_brake" => cfg.calib_brake = parse_calib(v),
                 "calib_clutch" => cfg.calib_clutch = parse_calib(v),
+                "calib_handbrake" => cfg.calib_handbrake = parse_calib(v),
                 "bind_gear_r" => cfg.bind_gears[0] = ButtonBind::parse_ini(v),
                 "bind_gear_1" => cfg.bind_gears[1] = ButtonBind::parse_ini(v),
                 "bind_gear_2" => cfg.bind_gears[2] = ButtonBind::parse_ini(v),
@@ -652,14 +964,19 @@ pub fn load_from_dir(dir: PathBuf) -> Config {
                             parts.next().map(str::parse::<f32>),
                             parts.next().map(str::parse::<f32>),
                         ) {
-                            cfg.veh_cams.insert(
-                                model,
-                                VehCamPreset {
-                                    fov: fov.clamp(0.60, 1.60),
-                                    seat_y: sy.clamp(-0.20, 0.20),
-                                    seat_z: sz.clamp(-0.15, 0.15),
-                                },
-                            );
+                            let norm_fov = normalize_loaded_veh_fov(fov, runner_deg);
+                            let sy_c = sy.clamp(-0.20, 0.20);
+                            let sz_c = sz.clamp(-0.15, 0.15);
+                            if norm_fov > 0.0 || (sy_c - cfg.fp_seat_y).abs() >= 0.005 || (sz_c - cfg.fp_seat_z).abs() >= 0.005 {
+                                cfg.veh_cams.insert(
+                                    model,
+                                    VehCamPreset {
+                                        fov: norm_fov,
+                                        seat_y: sy_c,
+                                        seat_z: sz_c,
+                                    },
+                                );
+                            }
                         }
                     } else if let Some(hex) = k.strip_prefix("veh_ffb_0x") {
                         if let (Ok(model), Ok(g)) =
@@ -693,14 +1010,17 @@ pub fn load_from_dir(dir: PathBuf) -> Config {
                         if let (Ok(model), Ok(fov)) =
                             (u64::from_str_radix(hex, 16), v.parse::<f32>())
                         {
-                            cfg.veh_cams.insert(
-                                model,
-                                VehCamPreset {
-                                    fov: fov.clamp(0.60, 1.60),
-                                    seat_y: cfg.fp_seat_y,
-                                    seat_z: cfg.fp_seat_z,
-                                },
-                            );
+                            let norm_fov = normalize_loaded_veh_fov(fov, runner_deg);
+                            if norm_fov > 0.0 {
+                                cfg.veh_cams.insert(
+                                    model,
+                                    VehCamPreset {
+                                        fov: norm_fov,
+                                        seat_y: cfg.fp_seat_y,
+                                        seat_z: cfg.fp_seat_z,
+                                    },
+                                );
+                            }
                         }
                     }
                 }
@@ -806,6 +1126,8 @@ pub fn save_config(cfg: &Config) {
          fp_seat_y={:.2}\n\
          fp_seat_z={:.2}\n\
          fp_fov_boost={:.2}\n\
+         fp_fov_match_vodka={}\n\
+         fp_car_fov={:.0}\n\
          hud_enabled={}\n\
          hud_mph={}\n\
          hud_telemetry={}\n\
@@ -856,6 +1178,7 @@ pub fn save_config(cfg: &Config) {
          calib_gas={}\n\
          calib_brake={}\n\
          calib_clutch={}\n\
+         calib_handbrake={}\n\
          bind_gear_r={}\n\
          bind_gear_1={}\n\
          bind_gear_2={}\n\
@@ -927,6 +1250,8 @@ pub fn save_config(cfg: &Config) {
         cfg.fp_seat_y,
         cfg.fp_seat_z,
         cfg.fp_fov_boost,
+        u8::from(cfg.fp_fov_match_vodka),
+        cfg.fp_car_fov,
         u8::from(cfg.hud_enabled),
         u8::from(cfg.hud_mph),
         u8::from(cfg.hud_telemetry),
@@ -977,6 +1302,7 @@ pub fn save_config(cfg: &Config) {
         fmt_calib(cfg.calib_gas),
         fmt_calib(cfg.calib_brake),
         fmt_calib(cfg.calib_clutch),
+        fmt_calib(cfg.calib_handbrake),
         fmt_btn(cfg.bind_gears[0]),
         fmt_btn(cfg.bind_gears[1]),
         fmt_btn(cfg.bind_gears[2]),
@@ -987,7 +1313,7 @@ pub fn save_config(cfg: &Config) {
     );
     for (&model, p) in &cfg.veh_cams {
         text.push_str(&format!(
-            "veh_cam_0x{model:016X}={:.2}:{:.2}:{:.2}\n",
+            "veh_cam_0x{model:016X}={:.0}:{:.2}:{:.2}\n",
             p.fov, p.seat_y, p.seat_z
         ));
     }

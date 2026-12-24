@@ -240,7 +240,9 @@ pub fn item_label(lang: Language, id: i32, fallback: &'static str) -> &'static s
         46 => ["FP Seat Fore / Aft", "Siège avant / arrière", "Asiento adel./atrás", "Sitz vor / zurück", "Fotel przód / tył", "Banco frente / trás", "Banco frente / trás"][i],
         47 => ["FP Seat Height", "Hauteur siège", "Altura asiento", "Sitzhöhe", "Wysokość fotela", "Altura banco", "Altura banco"][i],
         48 => ["FP Dynamic Speed FOV", "FOV dynamique vitesse", "FOV dinámico veloc.", "Dynamisches FOV", "Dynamiczne FOV", "FOV dinâmico veloc.", "FOV dinâmico veloc."][i],
-        49 => ["FP Base FOV (This Car)", "FOV base (ce véh.)", "FOV base (coche)", "Basis-FOV (Auto)", "Bazowe FOV (auto)", "FOV base (carro)", "FOV base (carro)"][i],
+        144 => ["Match VODKA FP FOV", "Suivre FOV FP VODKA", "Igualar FOV FP VODKA", "VODKA FP-FOV nutzen", "Zgodne FOV z VODKA", "Igualar FOV VODKA", "Igualar FOV VODKA"][i],
+        145 => ["Default Car FP FOV", "FOV FP auto défaut", "FOV FP coche base", "Standard-Auto-FOV", "Domyślne FOV auta", "FOV padrão carro", "FOV padrão carro"][i],
+        49 => ["FP Car FOV (This Car)", "FOV FP (ce véh.)", "FOV FP (este coche)", "Auto-FOV (dieses)", "FOV FP (to auto)", "FOV FP (este carro)", "FOV FP (este carro)"][i],
         79 => ["Cabin Wheel Sync", "Synchro volant cockpit", "Volante cabina 1:1", "Cockpit-Lenkrad 1:1", "Kierownica w kabinie", "Volante cockpit 1:1", "Volante cockpit 1:1"][i],
         // HUD
         43 => ["RPM & Speed HUD", "HUD vitesse & RPM", "HUD veloc. y RPM", "Drehzahl- & Tacho-HUD", "HUD prędkości i RPM", "HUD veloc. e RPM", "HUD veloc. e RPM"][i],

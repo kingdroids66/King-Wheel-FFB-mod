@@ -7,6 +7,7 @@
 #![allow(non_snake_case)]
 #![allow(dead_code)]
 
+mod blink;
 mod camera;
 mod config;
 mod dinput;
@@ -40,11 +41,12 @@ use windows::Win32::System::Memory::{
 use windows::Win32::System::ProcessStatus::{
     EnumProcessModules, GetModuleBaseNameA, GetModuleInformation, MODULEINFO,
 };
-use windows::Win32::System::Threading::GetCurrentProcess;
+use windows::Win32::System::Threading::{GetCurrentProcess, GetCurrentProcessId};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     GetAsyncKeyState, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYEVENTF_EXTENDEDKEY,
     KEYEVENTF_KEYUP, KEYEVENTF_SCANCODE, SendInput,
 };
+use windows::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, GetWindowThreadProcessId};
 use windows::core::BOOL;
 
 use config::{AxisId, Config, TransmissionMode};
@@ -60,12 +62,83 @@ static WHEEL_ENABLED: AtomicBool = AtomicBool::new(true);
 
 const STEER_CENTER_DZ: f32 = 0.04;
 static PAD_LX_BITS: AtomicU32 = AtomicU32::new(0);
+static PAD_TAKEOVER: AtomicBool = AtomicBool::new(false);
+static RIG_FEET_ACTIVE: AtomicBool = AtomicBool::new(false);
 static LINEAR_STEER_BITS: AtomicU32 = AtomicU32::new(0);
 static RAW_STEER_BITS: AtomicU32 = AtomicU32::new(0);
+
+static TITLE_BASE_1021: AtomicUsize = AtomicUsize::new(0);
+static TIME_SCALE_ARMED: AtomicBool = AtomicBool::new(false);
+
+const RVA_TIME_SCALE: usize = 0x06DF_5B80;
+const RVA_SYS_PAUSE: usize = 0x0744_6278;
+const RVA_FRONTEND_ACTIVE: usize = 0x0984_8C01;
+const RVA_USER_PAUSE: usize = 0x0ABB_E2E0;
+const RVA_MENU_PAUSE: usize = 0x0ABB_E2E1;
+
+fn verify_title_1021(base: usize) -> bool {
+    if base < 0x1_0000 {
+        return false;
+    }
+    unsafe {
+        let h = base as *const u8;
+        if h.read_unaligned() != b'M' || h.add(1).read_unaligned() != b'Z' {
+            return false;
+        }
+        let pe = (h.add(0x3C) as *const u32).read_unaligned() as usize;
+        if pe > 0x300 || (h.add(pe) as *const u32).read_unaligned() != 0x0000_4550 {
+            return false;
+        }
+        let stamp = (h.add(pe + 8) as *const u32).read_unaligned();
+        let magic = (h.add(pe + 0x18) as *const u16).read_unaligned();
+        let img_sz = (h.add(pe + 0x50) as *const u32).read_unaligned();
+        magic == 0x20B && stamp == 1_794_606_036 && img_sz == 0x0B06_D000
+    }
+}
+
+#[inline]
+fn read_armed_time_scale(base: usize) -> Option<f32> {
+    if base == 0 {
+        return None;
+    }
+    let ts = unsafe { *((base + RVA_TIME_SCALE) as *const f32) };
+    if !ts.is_finite() {
+        return None;
+    }
+    if (ts - 1.0).abs() < 1e-4 {
+        TIME_SCALE_ARMED.store(true, Ordering::Relaxed);
+    }
+    if TIME_SCALE_ARMED.load(Ordering::Relaxed) {
+        Some(ts)
+    } else {
+        None
+    }
+}
+
+#[inline]
+fn is_title_paused() -> bool {
+    let base = TITLE_BASE_1021.load(Ordering::Relaxed);
+    if base == 0 {
+        return false;
+    }
+    unsafe {
+        let b = |rva: usize| *((base + rva) as *const u8) != 0;
+        b(RVA_FRONTEND_ACTIVE)
+            || b(RVA_USER_PAUSE)
+            || b(RVA_MENU_PAUSE)
+            || b(RVA_SYS_PAUSE)
+            || read_armed_time_scale(base).is_some_and(|ts| (0.0..0.01).contains(&ts))
+    }
+}
+
+#[inline]
+fn title_in_slowmo() -> bool {
+    let base = TITLE_BASE_1021.load(Ordering::Relaxed);
+    read_armed_time_scale(base).is_some_and(|ts| (0.01..0.95).contains(&ts))
+}
 static ANALOG_MODE_ACTIVE: AtomicBool = AtomicBool::new(false);
 static ANALOG_GAS_BITS: AtomicU32 = AtomicU32::new(0);
 static ANALOG_BRAKE_BITS: AtomicU32 = AtomicU32::new(0);
-static ANALOG_HANDBRAKE_BITS: AtomicU32 = AtomicU32::new(0);
 static TC_CAP_BITS: AtomicU32 = AtomicU32::new(0x3f80_0000); // 1.0 (no cap)
 static ABS_CAP_BITS: AtomicU32 = AtomicU32::new(0x3f80_0000); // 1.0 (no cap)
 static PAD_HORN: AtomicBool = AtomicBool::new(false);
@@ -95,6 +168,38 @@ fn module_dir(hmod: HMODULE) -> PathBuf {
     } else {
         PathBuf::from(".")
     }
+}
+
+fn is_game_foreground() -> bool {
+    let fg = unsafe { GetForegroundWindow() };
+    if fg.0.is_null() {
+        return false;
+    }
+    let mut pid = 0u32;
+    unsafe { GetWindowThreadProcessId(fg, Some(&mut pid)) };
+    pid == unsafe { GetCurrentProcessId() }
+}
+
+/// Identifies dedicated standalone USB pedal sets so secondary USB handbrakes or shifters
+/// at `devs[1]` do not get probed for auto Gas/Brake or inverted `Slider0` clutch axes.
+fn is_standalone_pedal_set(name: &str) -> bool {
+    let l = name.to_ascii_lowercase();
+    if l.contains("handbrake") || l.contains("hbp") || l.contains("ebrake") || l.contains("shifter") {
+        return false;
+    }
+    l.contains("pedal")
+        || l.contains("heusinkveld")
+        || l.contains("t-lcm")
+        || l.contains("tlcm")
+        || l.contains("sr-p")
+        || l.contains("srp")
+        || l.contains("crp")
+        || l.contains("csl")
+        || l.contains("clubsport")
+        || l.contains("p1000")
+        || l.contains("p2000")
+        || l.contains("invicta")
+        || l.contains("forte")
 }
 
 pub(crate) fn log_msg(msg: &str) {
@@ -419,7 +524,7 @@ unsafe extern "C" fn hook_set_left_stick(io_pad: *mut u8) {
                 unsafe { std::mem::transmute(engine_fn) };
             unsafe { f(veh as *const u8, false, true, -1.0, true) };
         }
-        if !io_pad.is_null() && !gearbox::is_sim_paused() {
+        if !io_pad.is_null() && !(gearbox::is_sim_paused() || is_title_paused()) {
             unsafe {
                 *(io_pad.add(0x48) as *mut f32) = 0.0;
                 *(io_pad.add(0x4C) as *mut f32) = 0.0;
@@ -428,6 +533,7 @@ unsafe extern "C" fn hook_set_left_stick(io_pad: *mut u8) {
             }
         }
     }
+    let paused_now = gearbox::is_sim_paused() || is_title_paused();
     let mut pad_lx_raw = 0.0f32;
     if !io_pad.is_null() {
         let v = unsafe { *(io_pad.add(0x38) as *const f32) };
@@ -436,14 +542,32 @@ unsafe extern "C" fn hook_set_left_stick(io_pad: *mut u8) {
         }
     }
     PAD_LX_BITS.store(pad_lx_raw.to_bits(), Ordering::Relaxed);
-    if !io_pad.is_null() && CONNECTED.load(Ordering::Relaxed) && DRIVING_ACTIVE.load(Ordering::Relaxed) && WHEEL_ENABLED.load(Ordering::Relaxed) && !gearbox::is_sim_paused()
+    if !paused_now
+        && !menu::MENU_OPEN.load(Ordering::Relaxed)
+        && pad_lx_raw.abs() > 0.16
+        && !RIG_FEET_ACTIVE.load(Ordering::Relaxed)
     {
-        // Let controller right stick pan the camera freely without camera follow fighting it.
+        PAD_TAKEOVER.store(true, Ordering::Relaxed);
+    }
+    if !io_pad.is_null() && driving && !paused_now {
+        // Track right-stick camera look with a 0.15 deadzone so resting stick drift never blocks auto-center.
         let rx = unsafe { *(io_pad.add(0x40) as *const f32) };
         let ry = unsafe { *(io_pad.add(0x44) as *const f32) };
-        if rx.is_finite() && ry.is_finite() && (rx.abs() > 0.08 || ry.abs() > 0.08) {
+        let rx_clean = if rx.is_finite() && rx.abs() > 0.15 { rx } else { 0.0 };
+        camera::set_pad_look_x(rx_clean);
+        if rx.is_finite() && ry.is_finite() && (rx.abs() > 0.15 || ry.abs() > 0.15) {
             camera::notify_user_orbit();
         }
+    } else {
+        camera::set_pad_look_x(0.0);
+    }
+    if !io_pad.is_null()
+        && CONNECTED.load(Ordering::Relaxed)
+        && DRIVING_ACTIVE.load(Ordering::Relaxed)
+        && WHEEL_ENABLED.load(Ordering::Relaxed)
+        && !PAD_TAKEOVER.load(Ordering::Relaxed)
+        && !paused_now
+    {
 
         let linear = f32::from_bits(LINEAR_STEER_BITS.load(Ordering::Relaxed));
         let raw_s = f32::from_bits(RAW_STEER_BITS.load(Ordering::Relaxed));
@@ -485,13 +609,6 @@ unsafe extern "C" fn hook_set_left_stick(io_pad: *mut u8) {
 
         unsafe {
             let btns = io_pad.add(0x30) as *mut u32;
-            let hb_f = f32::from_bits(ANALOG_HANDBRAKE_BITS.load(Ordering::Relaxed)).clamp(0.0, 1.0);
-            if hb_f > 0.06 {
-                if hb_f > 0.10 {
-                    *btns |= 1 << 3; // RB
-                }
-                *(io_pad.add(0x54) as *mut f32) = (*(io_pad.add(0x54) as *const f32)).max(hb_f);
-            }
             if PAD_HORN.load(Ordering::Relaxed) {
                 *btns |= 1 << 9; // L3
                 *(io_pad.add(0x6C) as *mut f32) = 1.0;
@@ -539,7 +656,12 @@ unsafe extern "C" fn hook_speed_steer(x0: f32, x1: f32, x2: f32, x3: f32) -> f32
     let orig: unsafe extern "C" fn(f32, f32, f32, f32) -> f32 =
         unsafe { std::mem::transmute(ORIG_SPEED_STEER) };
     let out = unsafe { orig(x0, x1, x2, x3) };
-    if CONNECTED.load(Ordering::Relaxed) && DRIVING_ACTIVE.load(Ordering::Relaxed) && WHEEL_ENABLED.load(Ordering::Relaxed) {
+    if CONNECTED.load(Ordering::Relaxed)
+        && DRIVING_ACTIVE.load(Ordering::Relaxed)
+        && WHEEL_ENABLED.load(Ordering::Relaxed)
+        && !PAD_TAKEOVER.load(Ordering::Relaxed)
+        && !(gearbox::is_sim_paused() || is_title_paused())
+    {
         let raw = f32::from_bits(RAW_STEER_BITS.load(Ordering::Relaxed));
         if raw.abs() > STEER_CENTER_DZ && x0.abs() > 0.01 && x0.signum() == raw.signum() {
             // 100% bypass of GTA's high-speed steering reduction so high-speed turns stay responsive.
@@ -589,12 +711,15 @@ unsafe fn read_telemetry(a: &Addrs) -> WheelTelemetry {
     let telem = (|| unsafe {
         let ped = *(a.g_local_ped as *const *const u8);
         if !ptr_ok(ped as usize) {
+            camera::set_local_ped(0);
             return WheelTelemetry::default();
         }
         let ped_ecs_id = *(ped.add(0x9C) as *const u32);
         if (ped_ecs_id & 0x3E_0000) != 0x6_0000 {
+            camera::set_local_ped(0);
             return WheelTelemetry::default();
         }
+        camera::set_local_ped(ped as usize);
         let ped_get_veh: unsafe extern "C" fn(u32) -> *const u8 = std::mem::transmute(a.ped_get_veh);
         let veh = ped_get_veh(ped_ecs_id);
         if !ptr_ok(veh as usize) {
@@ -840,6 +965,7 @@ unsafe fn read_telemetry(a: &Addrs) -> WheelTelemetry {
         out
     })();
     CUR_VEH_PTR.store(found_veh, Ordering::Relaxed);
+    camera::set_player_veh_ptr(found_veh);
     telem
 }
 
@@ -931,16 +1057,18 @@ fn send_ext_key(scancode: u16, down: bool) {
 fn apply_learn_result(cfg: &mut Config, target: LearnTarget, ax: Option<config::AxisBind>, btn: Option<config::ButtonBind>) {
     match target {
         LearnTarget::Steer => if let Some(b) = ax { cfg.bind_steer = Some(b); },
-        LearnTarget::Gas => if let Some(b) = ax { cfg.bind_gas = Some(b); },
-        LearnTarget::Brake => if let Some(b) = ax { cfg.bind_brake = Some(b); },
-        LearnTarget::Clutch => if let Some(b) = ax { cfg.bind_clutch = Some(b); },
+        LearnTarget::Gas => if let Some(b) = ax { cfg.bind_gas = Some(b); cfg.calib_gas = None; },
+        LearnTarget::Brake => if let Some(b) = ax { cfg.bind_brake = Some(b); cfg.calib_brake = None; },
+        LearnTarget::Clutch => if let Some(b) = ax { cfg.bind_clutch = Some(b); cfg.calib_clutch = None; },
         LearnTarget::Handbrake => {
             if let Some(b) = ax {
                 cfg.bind_handbrake_axis = Some(b);
                 cfg.bind_handbrake = None;
+                cfg.calib_handbrake = None;
             } else if let Some(b) = btn {
                 cfg.bind_handbrake = Some(b);
                 cfg.bind_handbrake_axis = None;
+                cfg.calib_handbrake = None;
             }
         }
         LearnTarget::ShiftUp => if let Some(b) = btn { cfg.bind_shift_up = Some(b); },
@@ -980,16 +1108,22 @@ fn read_h_shifter(devs: &[dinput::InputDevice], cfg: &Config) -> i32 {
         return -1;
     }
 
-    // Auto-detect common USB H-shifters & Logitech G-series shifters when unbound
+    // Auto-detect dedicated USB H-shifters & Logitech G-series shifters when unbound
+    // (explicitly excluding USB handbrakes and pedal boxes).
     for d in devs.iter().skip(1) {
+        if !d.poll_ok {
+            continue;
+        }
         let lower = d.name.to_ascii_lowercase();
-        if lower.contains("shifter")
-            || lower.contains("th8")
-            || lower.contains("hgp")
-            || lower.contains("ssh")
-            || lower.contains("simjack")
-            || lower.contains("arduino")
-        {
+        let is_shifter = !lower.contains("handbrake")
+            && !lower.contains("hbp")
+            && !lower.contains("ebrake")
+            && !lower.contains("pedal")
+            && (lower.contains("shifter")
+                || lower.contains("th8")
+                || lower.contains("hgp")
+                || lower.contains("ssh"));
+        if is_shifter {
             for g in 0..6 {
                 if (d.state.rgbButtons[g] & 0x80) != 0 {
                     return (g + 1) as i32;
@@ -1000,7 +1134,7 @@ fn read_h_shifter(devs: &[dinput::InputDevice], cfg: &Config) -> i32 {
             }
         }
     }
-    if let Some(d0) = devs.first() {
+    if let Some(d0) = devs.first().filter(|d| d.poll_ok) {
         let lower = d0.name.to_ascii_lowercase();
         if lower.contains("g29") || lower.contains("g920") || lower.contains("g923") {
             for g in 0..6 {
@@ -1026,15 +1160,14 @@ fn read_h_shifter(devs: &[dinput::InputDevice], cfg: &Config) -> i32 {
 }
 
 fn auto_shift_buttons(devs: &[dinput::InputDevice]) -> (bool, bool) {
-    // Common wheel paddle / sequential shifter buttons across Logitech/Thrustmaster/Moza/Fanatec
-    let primary = &devs[0].state;
-    let mut up = (primary.rgbButtons[4] & 0x80) != 0 || (primary.rgbButtons[14] & 0x80) != 0;
-    let mut down = (primary.rgbButtons[5] & 0x80) != 0 || (primary.rgbButtons[15] & 0x80) != 0;
-    if devs.len() > 1 {
-        let sec = &devs[1].state;
-        up |= (sec.rgbButtons[4] & 0x80) != 0 || (sec.rgbButtons[14] & 0x80) != 0;
-        down |= (sec.rgbButtons[5] & 0x80) != 0 || (sec.rgbButtons[15] & 0x80) != 0;
-    }
+    // Only probe paddle buttons on the primary wheelbase `devs[0]` so secondary USB handbrakes
+    // or button boxes at `devs[1]` do not trigger accidental shifts when paddles are unbound.
+    let Some(d0) = devs.first().filter(|d| d.poll_ok) else {
+        return (false, false);
+    };
+    let primary = &d0.state;
+    let up = (primary.rgbButtons[4] & 0x80) != 0 || (primary.rgbButtons[14] & 0x80) != 0;
+    let down = (primary.rgbButtons[5] & 0x80) != 0 || (primary.rgbButtons[15] & 0x80) != 0;
     (up, down)
 }
 
@@ -1044,6 +1177,9 @@ fn worker() {
     let mut addrs = None;
     while !STOP_REQUESTED.load(Ordering::Acquire) {
         if let Some((base, size)) = find_title_module() {
+            if verify_title_1021(base) {
+                TITLE_BASE_1021.store(base, Ordering::Relaxed);
+            }
             gearbox::install(base, size);
             steering::install(base, size);
             wheel_anim::install(base, size);
@@ -1133,12 +1269,33 @@ fn worker() {
     let mut clip_ticks: u64 = 0;
     let mut total_ffb_ticks: u64 = 0;
     let mut ffb_test_state: (u32, std::time::Instant) = (0, std::time::Instant::now());
+    let mut takeover_anchor: f32 = 0.0;
+    let mut takeover_settle_until_ms: u64 = 0;
+    let mut prev_pad_takeover = false;
     sfx::ensure_started();
+    {
+        let (r_deg, r_cust) = config::runner_fp_fov();
+        let src = config::runner_settings_path()
+            .map_or_else(|| "not found".to_owned(), |p| p.display().to_string());
+        log_msg(&format!(
+            "camera: initial VODKA first_person_fov = {r_deg:.0} deg ({}, {src})",
+            if r_cust { "custom" } else { "default" }
+        ));
+    }
 
     while !STOP_REQUESTED.load(Ordering::Acquire) {
         let loop_dt = last_loop_ts.elapsed().as_secs_f32().clamp(0.0005, 0.05);
         last_loop_ts = std::time::Instant::now();
         config::flush_pending_save(false);
+        if ffb_hist_tick % 125 == 0
+            && let Some((deg, is_cust, src)) = config::refresh_runner_fp_fov()
+        {
+            log_msg(&format!(
+                "camera: synced VODKA first_person_fov = {deg:.0} deg ({}, {})",
+                if is_cust { "custom" } else { "default" },
+                src.display()
+            ));
+        }
 
         // Hot-reconnect USB devices if unplugged or manually rescanned via F8.
         let manual_rescan = menu::RESCAN_DEVS_REQ.swap(false, Ordering::Relaxed);
@@ -1298,7 +1455,7 @@ fn worker() {
             let log_tail = std::fs::read_to_string(dir.join("WheelFFB.log"))
                 .map(|s| {
                     let lines: Vec<&str> = s.lines().collect();
-                    lines[lines.len().saturating_sub(60)..].join("\n")
+                    lines[lines.len().saturating_sub(200)..].join("\n")
                 })
                 .unwrap_or_else(|_| "(no log yet)".to_owned());
             let report = format!(
@@ -1309,9 +1466,9 @@ fn worker() {
                  SimHub: enabled={} port={} | FFB smoothing: {:.2}\n\
                  Vehicle: hash=0x{:016X} lock={:.1}deg mass={:.0}kg class={} is_boat={}\n\
                  Transmission: {} | realistic_clutch={} | bite={:.2} | freewheel={} | hill_hold={}\n\
-                 Pedal Calib: gas={:?} brake={:?} clutch={:?}\n\
+                 Pedal Calib: gas={:?} brake={:?} clutch={:?} handbrake={:?}\n\
                  Devices ({}):\n{}\n\
-                 --- Last 60 Log Lines ---\n{}\n",
+                 --- Last 200 Log Lines ---\n{}\n",
                 crate::i18n::Language::from_i32(cfg.language).label(),
                 crate::i18n::resolve(crate::i18n::Language::from_i32(cfg.language)).label(),
                 gearbox::is_hooked(),
@@ -1335,6 +1492,7 @@ fn worker() {
                 cfg.calib_gas,
                 cfg.calib_brake,
                 cfg.calib_clutch,
+                cfg.calib_handbrake,
                 devs.len(),
                 dev_list.join("\n"),
                 log_tail,
@@ -1343,30 +1501,30 @@ fn worker() {
             log_msg("diag: exported WheelFFB_diag.txt");
         }
 
-        // One-Click Pedal Calibration Wizard (1.5s release -> 3.5s floor Gas/Brake/Clutch)
+        // One-Click Pedal & Handbrake Calibration Wizard (1.5s release -> 3.5s floor Pedals & pull Handbrake)
         {
             static CAL_START: std::sync::Mutex<Option<std::time::Instant>> = std::sync::Mutex::new(None);
-            static CAL_REST: std::sync::Mutex<[i32; 3]> = std::sync::Mutex::new([0; 3]);
-            static CAL_PEAK: std::sync::Mutex<[i32; 3]> = std::sync::Mutex::new([0; 3]);
-            static CAL_PEAK_D: std::sync::Mutex<[i32; 3]> = std::sync::Mutex::new([0; 3]);
+            static CAL_REST: std::sync::Mutex<[i32; 4]> = std::sync::Mutex::new([0; 4]);
+            static CAL_PEAK: std::sync::Mutex<[i32; 4]> = std::sync::Mutex::new([0; 4]);
+            static CAL_PEAK_D: std::sync::Mutex<[i32; 4]> = std::sync::Mutex::new([0; 4]);
             if menu::CALIB_REQ.swap(0, Ordering::Relaxed) == 1 {
                 if let Ok(mut g) = CAL_START.lock() { *g = Some(std::time::Instant::now()); }
-                if let Ok(mut g) = CAL_PEAK_D.lock() { *g = [0; 3]; }
+                if let Ok(mut g) = CAL_PEAK_D.lock() { *g = [0; 4]; }
                 if let Ok(mut s) = menu::CALIB_STATUS.lock() {
-                    *s = "Calib 1/2: RELEASE all pedals...".to_owned();
+                    *s = "Calib 1/2: RELEASE pedals & handbrake...".to_owned();
                 }
             }
             let cal_t = CAL_START.lock().ok().and_then(|g| g.map(|t| t.elapsed().as_secs_f32()));
             if let Some(el) = cal_t {
-                let binds = [cfg.bind_gas, cfg.bind_brake, cfg.bind_clutch];
+                let binds = [cfg.bind_gas, cfg.bind_brake, cfg.bind_clutch, cfg.bind_handbrake_axis];
                 let raw_of = |b_opt: Option<config::AxisBind>| -> Option<i32> {
                     let b = b_opt?;
-                    let d = devs.get(b.dev)?;
+                    let d = devs.get(b.dev).filter(|d| d.poll_ok)?;
                     Some(dinput::axis_raw(&d.state, b.axis))
                 };
                 if el < 1.5 {
                     if let (Ok(mut r), Ok(mut p)) = (CAL_REST.lock(), CAL_PEAK.lock()) {
-                        for i in 0..3 {
+                        for i in 0..4 {
                             if let Some(v) = raw_of(binds[i]) {
                                 r[i] = v;
                                 p[i] = v;
@@ -1374,11 +1532,11 @@ fn worker() {
                         }
                     }
                     if let Ok(mut s) = menu::CALIB_STATUS.lock() {
-                        *s = format!("Calib 1/2: RELEASE all pedals ({:.1}s)...", (1.5 - el).max(0.0));
+                        *s = format!("Calib 1/2: RELEASE pedals & handbrake ({:.1}s)...", (1.5 - el).max(0.0));
                     }
                 } else if el < 5.0 {
                     if let (Ok(r), Ok(mut p), Ok(mut pd)) = (CAL_REST.lock(), CAL_PEAK.lock(), CAL_PEAK_D.lock()) {
-                        for i in 0..3 {
+                        for i in 0..4 {
                             if let Some(v) = raw_of(binds[i]) {
                                 let d = (v - r[i]).abs();
                                 if d > pd[i] {
@@ -1389,7 +1547,7 @@ fn worker() {
                         }
                     }
                     if let Ok(mut s) = menu::CALIB_STATUS.lock() {
-                        *s = format!("Calib 2/2: FLOOR Gas/Brake/Clutch ({:.1}s)...", (5.0 - el).max(0.0));
+                        *s = format!("Calib 2/2: FLOOR pedals & PULL handbrake ({:.1}s)...", (5.0 - el).max(0.0));
                     }
                 } else {
                     if let (Ok(r), Ok(p), Ok(pd)) = (CAL_REST.lock(), CAL_PEAK.lock(), CAL_PEAK_D.lock()) {
@@ -1397,9 +1555,10 @@ fn worker() {
                             if c.bind_gas.is_some() && pd[0] > 500 { c.calib_gas = Some((r[0], p[0], c.pedal_deadzone.max(0.02))); }
                             if c.bind_brake.is_some() && pd[1] > 500 { c.calib_brake = Some((r[1], p[1], c.pedal_deadzone.max(0.02))); }
                             if c.bind_clutch.is_some() && pd[2] > 500 { c.calib_clutch = Some((r[2], p[2], c.pedal_deadzone.max(0.02))); }
+                            if c.bind_handbrake_axis.is_some() && pd[3] > 500 { c.calib_handbrake = Some((r[3], p[3], c.pedal_deadzone.max(0.02))); }
                         });
                         config::save_config(&config::get_config());
-                        log_msg("calib: pedal calibration complete & saved");
+                        log_msg("calib: pedal & handbrake calibration complete & saved");
                     }
                     if let Ok(mut g) = CAL_START.lock() { *g = None; }
                     if let Ok(mut s) = menu::CALIB_STATUS.lock() {
@@ -1415,13 +1574,13 @@ fn worker() {
             if v <= dz { 0.0 } else { ((v - dz) / (1.0 - dz)).clamp(0.0, 1.0) }
         };
         let (raw_gas_p, raw_brk_p) = if devs.is_empty() {
-         (0.0, 0.0)
-     } else if let (Some(gb), Some(bb)) = (cfg.bind_gas, cfg.bind_brake) {
+            (0.0, 0.0)
+        } else if let (Some(gb), Some(bb)) = (cfg.bind_gas, cfg.bind_brake) {
             (
                 dinput::read_bound_pedal_calib(&devs, gb, cfg.calib_gas),
                 dinput::read_bound_pedal_calib(&devs, bb, cfg.calib_brake),
             )
-        } else if devs.len() > 1 {
+        } else if devs.len() > 1 && is_standalone_pedal_set(&devs[1].name) {
             let (sg, sb) = if devs[1].poll_ok {
                 dinput::map_pedals_auto(&mut sec_pedal_mode, devs[1].state.lY, devs[1].state.lRz)
             } else {
@@ -1445,10 +1604,10 @@ fn worker() {
         let mut clutch = if let Some(cb) = cfg.bind_clutch {
             let v = dinput::read_bound_pedal_calib(&devs, cb, cfg.calib_clutch);
             if cfg.calib_clutch.is_some() { v } else { apply_dz(v) }
-        } else if devs.len() > 1 {
-            // Auto-calibrate G25 clutch on Slider0 (65535->0 inverted, ignoring 32768 uninitialized)
+        } else if devs.len() > 1 && devs[1].poll_ok && is_standalone_pedal_set(&devs[1].name) {
+            // Auto-calibrate clutch on Slider0 only for actual standalone pedal sets
             let raw = dinput::axis_raw(&devs[1].state, AxisId::Slider0);
-            if raw == 32768 {
+            if raw == 0 || raw == 32768 {
                 0.0
             } else {
                 let norm = (65535 - raw) as f32 / 65535.0;
@@ -1856,17 +2015,51 @@ fn worker() {
             false
         };
 
-        // Progressive / analog handbrake curve (smooth feathering for drifts)
-        let hb_analog_raw = if let Some(hb_ax) = cfg.bind_handbrake_axis {
-            let v = dinput::read_bound_pedal(&devs, hb_ax);
-            if v <= 0.04 { 0.0 } else { ((v - 0.04) / 0.96).clamp(0.0, 1.0).powf(cfg.handbrake_curve.clamp(0.5, 2.0)) }
-        } else if let Some(hb_bind) = cfg.bind_handbrake {
-            if dinput::read_bound_button(&devs, hb_bind) { 1.0 } else { 0.0 }
-        } else if !devs.is_empty() && ((devs[0].state.rgbButtons[4] & 0x80) != 0
-            || (devs[0].state.rgbButtons[12] & 0x80) != 0
-            || devs.get(1).is_some_and(|d| (d.state.rgbButtons[0] & 0x80) != 0))
-        {
+        // Progressive / analog handbrake curve (supports persisted Wizard calibration plus
+        // automatic resting-zero & short-throw tracking for uncalibrated 32768-midpoint / load-cell levers).
+        static HB_AUTO_RANGE: std::sync::Mutex<Option<(config::AxisBind, i32, i32)>> =
+            std::sync::Mutex::new(None);
+        let hb_btn_down = cfg.bind_handbrake.is_some_and(|b| dinput::read_bound_button(&devs, b));
+        let hb_analog_raw = if hb_btn_down {
             1.0
+        } else if let Some(hb_ax) = cfg.bind_handbrake_axis {
+            let lin_v = if cfg.calib_handbrake.is_some() {
+                if let Ok(mut g) = HB_AUTO_RANGE.lock() {
+                    *g = None;
+                }
+                dinput::read_bound_pedal_calib(&devs, hb_ax, cfg.calib_handbrake)
+            } else if let Some(d) = devs.get(hb_ax.dev).filter(|d| d.poll_ok) {
+                let raw = dinput::axis_raw(&d.state, hb_ax.axis);
+                let (lo, hi) = d.axis_ranges[hb_ax.axis as usize];
+                let min_span = ((hi - lo).abs() / 4).max(4000);
+                let norm = if let Ok(mut g) = HB_AUTO_RANGE.lock() {
+                    let (b_prev, mut rest, mut span) = match *g {
+                        Some(st) if st.0 == hb_ax => st,
+                        _ => (hb_ax, raw, min_span),
+                    };
+                    if (!hb_ax.invert && raw < rest) || (hb_ax.invert && raw > rest) {
+                        rest = raw;
+                    }
+                    let travel = if hb_ax.invert { rest - raw } else { raw - rest }.max(0);
+                    if travel > span {
+                        span = travel;
+                    }
+                    *g = Some((b_prev, rest, span));
+                    (travel as f32 / span.max(1000) as f32).clamp(0.0, 1.0)
+                } else {
+                    dinput::read_bound_pedal(&devs, hb_ax)
+                };
+                apply_dz(norm)
+            } else {
+                0.0
+            };
+            if lin_v <= 0.04 {
+                0.0
+            } else {
+                ((lin_v - 0.04) / 0.96)
+                    .clamp(0.0, 1.0)
+                    .powf(cfg.handbrake_curve.clamp(0.5, 2.0))
+            }
         } else {
             0.0
         };
@@ -1916,9 +2109,9 @@ fn worker() {
             raw_steer,
         );
         camera::set_vehicle_model(if telem.valid { telem.model_hash } else { 0 });
-        // Numpad 5 toggles First-Person both in-car AND on-foot (ignored while F8 menu is open).
+        // Numpad 5 toggles First-Person both in-car AND on-foot (works even if NumLock is off via 0x0C).
         if !menu::MENU_OPEN.load(Ordering::Relaxed) {
-            let np5 = unsafe { GetAsyncKeyState(0x65) } < 0; // Numpad 5
+            let np5 = unsafe { GetAsyncKeyState(0x65) < 0 || GetAsyncKeyState(0x0C) < 0 }; // Numpad 5
             if np5 && !prev_np5 {
                 camera::toggle_fp();
             }
@@ -1931,10 +2124,10 @@ fn worker() {
          let np_add = unsafe { GetAsyncKeyState(0x6B) } < 0; // Numpad +
          let np_mul = unsafe { GetAsyncKeyState(0x6A) } < 0; // Numpad *
          if np_sub && !prev_np_sub {
-             camera::adjust_current_fov(-0.02);
+             camera::adjust_current_fov(-1.0);
          }
          if np_add && !prev_np_add {
-             camera::adjust_current_fov(0.02);
+             camera::adjust_current_fov(1.0);
          }
          if np_mul && !prev_np_mul {
              camera::reset_current_fov();
@@ -1977,10 +2170,15 @@ fn worker() {
         } else {
             0
         };
+        let cur_gear = gearbox::SHOWN_GEAR.load(Ordering::Relaxed);
+        let rev_gear_ok = cur_gear == 0
+            || (cur_gear == -2 && (brake > 0.10 || unsafe { GetAsyncKeyState(0x53) } < 0));
         let in_rev_cam = telem.valid
             && !telem.is_boat
             && cfg.auto_reverse_cam
-            && (gearbox::SHOWN_GEAR.load(Ordering::Relaxed) == 0 || telem.v_fwd < -1.0);
+            && !gearbox::is_engine_off()
+            && rev_gear_ok
+            && telem.v_fwd < -0.08;
         camera::set_glance_and_reverse(glance_dir, in_rev_cam);
         let kb_gas = if !menu::MENU_OPEN.load(Ordering::Relaxed)
             && unsafe { GetAsyncKeyState(0x57) } < 0
@@ -2015,7 +2213,7 @@ fn worker() {
         // Clean Assetto-style Drift Mode (NO CWheel friction hacks, NO yaw hacks, NO auto-handbrake):
         // Full quick-ratio turn-in (never fights initiation), progressive anti-spin catch above the
         // target angle band, real velocity-tracking FFB alignment, and crisp clutch-kick.
-        let mut drift_steer = raw_steer;
+        let mut drift_steer = dz_steer;
         let gas_eff = gas.max(kb_gas);
         if telem.valid && !telem.is_boat && cfg.drift_mode > 0 && !menu::MENU_OPEN.load(Ordering::Relaxed) {
             let (qratio, target_deg, spin_guard, auto_kick) = match cfg.drift_mode {
@@ -2084,20 +2282,68 @@ fn worker() {
             }
         }
 
+        let sim_paused_now = gearbox::is_sim_paused() || is_title_paused();
+        let now_tick_ms = now_ms();
+        let rig_feet_or_btns = !devs.is_empty()
+            && (gas > 0.08
+                || brake > 0.08
+                || clutch > 0.15
+                || hb
+                || shift_up_now
+                || shift_down_now
+                || starter_now
+                || auto_rev_now);
+        RIG_FEET_ACTIVE.store(rig_feet_or_btns, Ordering::Relaxed);
+
         let pad_lx_now = f32::from_bits(PAD_LX_BITS.load(Ordering::Relaxed));
-        let pad_stronger = pad_lx_now.abs() > 0.05 && pad_lx_now.abs() >= drift_steer.abs();
-        let wheel_yielding_to_pad = devs.is_empty()
-            || pad_stronger
-            || (raw_steer.abs() <= STEER_CENTER_DZ && pad_lx_now.abs() > 0.03);
+        let mut pad_takeover = PAD_TAKEOVER.load(Ordering::Relaxed);
+        if devs.is_empty() {
+            pad_takeover = false;
+            prev_pad_takeover = false;
+            PAD_TAKEOVER.store(false, Ordering::Relaxed);
+        } else {
+            if !sim_paused_now && !menu_open && !rig_feet_or_btns && pad_lx_now.abs() > 0.16 {
+                if !pad_takeover {
+                    pad_takeover = true;
+                    PAD_TAKEOVER.store(true, Ordering::Relaxed);
+                    log_msg("input: controller takeover latched (wheel muted until touched)");
+                }
+                takeover_anchor = steer_norm;
+                takeover_settle_until_ms = now_tick_ms + 280;
+            }
+            if pad_takeover {
+                if !prev_pad_takeover
+                    || now_tick_ms < takeover_settle_until_ms
+                    || menu_open
+                    || ffb_test_state.0 != 0
+                {
+                    takeover_anchor = steer_norm;
+                    if !prev_pad_takeover {
+                        takeover_settle_until_ms = now_tick_ms + 280;
+                    }
+                }
+                let wheel_turned_by_hand = now_tick_ms >= takeover_settle_until_ms
+                    && !menu_open
+                    && ffb_test_state.0 == 0
+                    && (steer_norm - takeover_anchor).abs() > 0.025;
+                if rig_feet_or_btns || wheel_turned_by_hand {
+                    pad_takeover = false;
+                    PAD_TAKEOVER.store(false, Ordering::Relaxed);
+                    log_msg("input: wheel activity detected (wheel control resumed)");
+                }
+            }
+            prev_pad_takeover = pad_takeover;
+        }
+
+        let wheel_driving = cfg.enabled
+            && !devs.is_empty()
+            && !pad_takeover
+            && telem.valid
+            && !sim_paused_now
+            && !menu::MENU_OPEN.load(Ordering::Relaxed);
+
         steering::set_target(
-            if cfg.direct_steer
-                && cfg.enabled
-                && !devs.is_empty()
-                && !wheel_yielding_to_pad
-                && telem.valid
-                && !gearbox::is_sim_paused()
-                && !menu::MENU_OPEN.load(Ordering::Relaxed)
-            {
+            if cfg.direct_steer && wheel_driving {
                 gearbox::player_comp()
             } else {
                 0
@@ -2105,22 +2351,22 @@ fn worker() {
             drift_steer,
         );
         wheel_anim::set_state(
-            if cfg.cabin_wheel_anim
-                && cfg.enabled
-                && !devs.is_empty()
-                && !wheel_yielding_to_pad
-                && telem.valid
-            {
+            if cfg.cabin_wheel_anim && wheel_driving {
                 CUR_VEH_PTR.load(Ordering::Relaxed)
             } else {
                 0
             },
-            raw_steer * cfg.hw_angle * 0.5,
+            steer_norm * cfg.hw_angle * 0.5,
         );
         gearbox::set_inputs(telem.valid, speed, gas.max(kb_gas), clutch, h_gear);
 
         // Continuous throttle/brake output: either 250 Hz delta-sigma key PWM OR direct analog ioPad triggers.
-     if telem.valid && cfg.enabled && !menu::MENU_OPEN.load(Ordering::Relaxed) {
+        if telem.valid
+            && cfg.enabled
+            && !devs.is_empty()
+            && !pad_takeover
+            && !menu::MENU_OPEN.load(Ordering::Relaxed)
+        {
          let stalled = gearbox::is_engine_off();
          let manual_ign_lock = stalled && cfg.manual_ignition_only && cfg.bind_starter.is_some();
          let creep = gearbox::should_creep();
@@ -2140,7 +2386,7 @@ fn worker() {
              }
          };
 
-         let (mut w_target, mut s_target, hb_hold) = if in_rev {
+         let (mut w_target, mut s_target, solid_hb_hold) = if in_rev {
              let rev_gas = if stalled {
                  0.0
              } else if gas <= 0.04 && creep {
@@ -2157,7 +2403,7 @@ fn worker() {
              } else {
                  (0.0, false)
              };
-             (rev_brk_w, rev_gas, hb || rev_brk_hb)
+             (rev_brk_w, rev_gas, hb_btn_down || rev_brk_hb || hb_analog_raw >= 0.92)
          } else {
              let mut fwd_gas = if stalled || gearbox::is_ign_cutting() {
                  0.0
@@ -2190,14 +2436,15 @@ fn worker() {
              } else {
                  (0.0, false)
              };
-                // One-button burnout / line lock: hold moderate brake while passing full gas.
-                let line_lock_s = if line_lock_now && !stalled && speed_now < 4.5 && gas > 0.15 {
-                    fwd_brk_s.max(0.65)
-                } else {
-                    fwd_brk_s
-                };
-                (fwd_gas, line_lock_s, hb || fwd_brk_hb || hill_hold_now)
-            };
+             // One-button burnout / line lock: hold moderate brake while passing full gas.
+             let line_lock_s = if line_lock_now && !stalled && speed_now < 4.5 && gas > 0.15 {
+                 fwd_brk_s.max(0.65)
+             } else {
+                 fwd_brk_s
+             };
+             (fwd_gas, line_lock_s, hb_btn_down || fwd_brk_hb || hill_hold_now || hb_analog_raw >= 0.92)
+         };
+            let hb_any = solid_hb_hold || hb_analog_raw >= 0.05;
 
             // Freewheel coasting (idea credited to kipavy/gta6-wheel): when drive is cut
             // (neutral or clutch pressed past bite) and nobody is braking, send the smallest
@@ -2211,7 +2458,7 @@ fn worker() {
                 && cfg.transmission != TransmissionMode::Automatic
                 && !stalled
                 && (gearbox::is_drive_cut() || eng_brake_coast)
-                && !hb_hold
+                && !hb_any
                 && brake <= 0.08
                 && gas <= 0.04
                 && speed > 0.35
@@ -2268,9 +2515,27 @@ fn worker() {
             menu::LIVE_TC_ACTIVE.store(tc_active, Ordering::Relaxed);
             menu::LIVE_ABS_ACTIVE.store(abs_active, Ordering::Relaxed);
 
+            // Frame-safe 64 ms (~15.6 Hz) proportional Space PWM for partial analog handbrake pulls
+            // (>= 18 ms minimum ON & OFF windows so 60 Hz physics frames see smooth progressive rear drag,
+            // latching solid above 92% pull, on digital button press, or during hill/stop hold).
+            let game_fg = is_game_foreground() && !sim_paused_now;
+            let h_want = if !game_fg {
+                hb_acc = 0.0;
+                false
+            } else if solid_hb_hold {
+                hb_acc = 0.0;
+                true
+            } else if hb_analog_raw >= 0.05 {
+                hb_acc = (hb_acc + loop_dt * 1000.0) % 64.0;
+                let on_ms = 18.0 + ((hb_analog_raw - 0.05) / 0.87).clamp(0.0, 1.0) * 28.0;
+                hb_acc < on_ms
+            } else {
+                hb_acc = 0.0;
+                false
+            };
+
             if cfg.pedals_as_keys {
                 ANALOG_MODE_ACTIVE.store(false, Ordering::Relaxed);
-                ANALOG_HANDBRAKE_BITS.store(0, Ordering::Relaxed);
                 let step_ds = |acc: &mut f32, target: f32| -> bool {
                     if target <= 0.001 {
                         *acc = 0.0;
@@ -2289,10 +2554,8 @@ fn worker() {
                     }
                 };
 
-                let g_now = step_ds(&mut gas_acc, w_target);
-                let b_now = step_ds(&mut brk_acc, s_target);
-                let hb_target = if hb_hold && hb_analog_raw < 0.05 { 1.0 } else { hb_analog_raw };
-                let h_now = step_ds(&mut hb_acc, hb_target);
+                let g_now = game_fg && step_ds(&mut gas_acc, w_target);
+                let b_now = game_fg && step_ds(&mut brk_acc, s_target);
                 if g_now != gas_held {
                     gas_held = g_now;
                     send_key(0x11, g_now); // W
@@ -2301,31 +2564,28 @@ fn worker() {
                     brake_held = b_now;
                     send_key(0x1F, b_now); // S
                 }
-                if h_now != hb_held {
-                    hb_held = h_now;
-                    send_key(0x39, h_now); // Space
+                if h_want != hb_held {
+                    hb_held = h_want;
+                    send_key(0x39, h_want); // Space
                 }
             } else {
                 if gas_held { gas_held = false; send_key(0x11, false); }
                 if brake_held { brake_held = false; send_key(0x1F, false); }
-                let digital_hb = hb_hold && hb_analog_raw < 0.05;
-                if digital_hb != hb_held {
-                    hb_held = digital_hb;
-                    send_key(0x39, digital_hb); // Space
+                if h_want != hb_held {
+                    hb_held = h_want;
+                    send_key(0x39, h_want); // Space
                 }
                 ANALOG_GAS_BITS.store(w_target.to_bits(), Ordering::Relaxed);
                 ANALOG_BRAKE_BITS.store(s_target.to_bits(), Ordering::Relaxed);
-                let hb_out = if digital_hb { 1.0 } else { hb_analog_raw };
-                ANALOG_HANDBRAKE_BITS.store(hb_out.to_bits(), Ordering::Relaxed);
                 ANALOG_MODE_ACTIVE.store(true, Ordering::Relaxed);
             }
         } else {
+            hb_acc = 0.0;
             TC_CAP_BITS.store(1.0f32.to_bits(), Ordering::Relaxed);
             ABS_CAP_BITS.store(1.0f32.to_bits(), Ordering::Relaxed);
             menu::LIVE_TC_ACTIVE.store(false, Ordering::Relaxed);
             menu::LIVE_ABS_ACTIVE.store(false, Ordering::Relaxed);
             ANALOG_MODE_ACTIVE.store(false, Ordering::Relaxed);
-            ANALOG_HANDBRAKE_BITS.store(0, Ordering::Relaxed);
             if gas_held { gas_held = false; send_key(0x11, false); }
             if brake_held { brake_held = false; send_key(0x1F, false); }
             if hb_held { hb_held = false; send_key(0x39, false); }
@@ -2333,7 +2593,23 @@ fn worker() {
 
         // Physics FFB + Engine RPM texture (+ Live FFB Test Tool: Left Kick / Right Kick / Sine Sweep)
         // Hoisted G-forces, Tire Thermodynamics & Grip States (runs even with no FFB wheel or while paused).
-        let sim_paused = gearbox::is_sim_paused();
+        let sim_paused = gearbox::is_sim_paused() || is_title_paused();
+        let in_slowmo = title_in_slowmo();
+        static INVALID_TICKS: AtomicU32 = AtomicU32::new(100);
+        static LAST_VALID_MODEL: AtomicU64 = AtomicU64::new(0);
+        let invalid_ticks = if telem.valid {
+            INVALID_TICKS.store(0, Ordering::Relaxed);
+            if telem.model_hash != 0 {
+                LAST_VALID_MODEL.store(telem.model_hash, Ordering::Relaxed);
+            }
+            0
+        } else {
+            INVALID_TICKS.fetch_add(1, Ordering::Relaxed).saturating_add(1)
+        };
+        let telem_hold = !telem.valid && invalid_ticks <= 12;
+        if !telem.valid && !telem_hold {
+            LAST_VALID_MODEL.store(0, Ordering::Relaxed);
+        }
         static TIRE_TEMPS: std::sync::Mutex<[f32; 4]> = std::sync::Mutex::new([28.0; 4]);
         let mut temps_now = [28.0f32; 4];
         if telem.valid && !sim_paused {
@@ -2413,8 +2689,15 @@ fn worker() {
                 };
                 menu::LIVE_TIRE_STATES[i].store(st, Ordering::Relaxed);
             }
-        } else if let Ok(tt) = TIRE_TEMPS.lock() {
-            temps_now = *tt;
+        } else {
+            if let Ok(tt) = TIRE_TEMPS.lock() {
+                temps_now = *tt;
+            }
+            if !telem.valid && !telem_hold {
+                for st_atom in &menu::LIVE_TIRE_STATES {
+                    st_atom.store(1, Ordering::Relaxed);
+                }
+            }
         }
 
         // Vehicle class classification (used by HUD & Auto Class FFB).
@@ -2438,12 +2721,12 @@ fn worker() {
         };
         menu::LIVE_VEH_CLASS.store(veh_class_id, Ordering::Relaxed);
 
-        // Hardware RPM Shift LEDs (Logitech HID / MOZA USB serial) — blanks cleanly on pause/exit.
+        // Hardware RPM Shift LEDs (Logitech HID / MOZA USB serial) — blanks cleanly on pause, exit, or controller takeover.
         if let Some(ref leds) = wheel_leds {
             let rpm = f32::from_bits(gearbox::SHOWN_RPM.load(Ordering::Relaxed)).max(0.0);
             let top_rpm = f32::from_bits(gearbox::SHOWN_TOP_RPM.load(Ordering::Relaxed)).max(6500.0);
             leds.update(
-                cfg.enabled && telem.valid && !sim_paused && !gearbox::is_engine_off(),
+                cfg.enabled && !pad_takeover && telem.valid && !sim_paused && !gearbox::is_engine_off(),
                 (rpm / top_rpm).clamp(0.0, 1.0),
             );
         }
@@ -2482,10 +2765,13 @@ fn worker() {
             }
 
             if !ran_test {
-                if !cfg.enabled {
+                if !cfg.enabled || pad_takeover {
                     ffb_smooth = 0.0;
+                    crash_kick = 0.0;
+                    let _ = safety_filter.apply(cfg.ffb_safety, false, raw_steer, 0.0);
                     ffb_rig.update(&devs[0].dev, 0, 0, 0, 0, 30_000, 0);
                 } else if sim_paused {
+                    let _ = safety_filter.apply(cfg.ffb_safety, false, raw_steer, 0.0);
                     let hold_damper = (0.45 * DI_FFNOMINALMAX as f32) as i32;
                     ffb_rig.update(&devs[0].dev, 0, 0, 0, 0, 30_000, hold_damper);
                 } else {
@@ -2539,12 +2825,19 @@ fn worker() {
                         }
 
                         static SLIDE_EMA_BITS: AtomicU32 = AtomicU32::new(0);
+                        static ASYM_EMA_BITS: AtomicU32 = AtomicU32::new(0);
                         if telem.is_boat {
                             // Keep boat helm sway, wave landing slam, and hull chop calculated above.
                         } else if any_g && speed > 0.6 {
                             let a = raw_steer.abs();
+                            let center_t = (a / 0.035).clamp(0.0, 1.0);
+                            let center_ease = center_t * center_t * (3.0 - 2.0 * center_t);
                             let steer_scaled = (a * 1.45).clamp(0.0, 1.0);
-                            let steer_eq = raw_steer.signum() * steer_scaled.powf(0.85) * 0.90 * cfg.rack_weight;
+                            let steer_eq = raw_steer.signum()
+                                * steer_scaled.powf(0.85)
+                                * center_ease
+                                * 0.90
+                                * cfg.rack_weight;
 
                             let lat_slip = telem.v_lat.abs();
                             let slip_ratio = if speed > 1.0 { lat_slip / speed } else { 0.0 };
@@ -2630,12 +2923,20 @@ fn worker() {
                             } else {
                                 d_fl
                             };
-                            let asym_kick = if cfg.road_gain > 0.02 {
+                            let raw_asym = if cfg.road_gain > 0.02 {
                                 let bump_asym = ((d_fl - d_fr).abs() - 0.11).max(0.0) * (d_fl - d_fr).signum();
                                 (bump_asym * 0.9 * speed_weight * cfg.road_gain).clamp(-0.08, 0.08)
                             } else {
                                 0.0
                             };
+                            let prev_asym = f32::from_bits(ASYM_EMA_BITS.load(Ordering::Relaxed));
+                            let asym_alpha = if raw_asym.abs() > prev_asym.abs() { 0.25 } else { 0.12 };
+                            let asym_kick = if cfg.road_gain > 0.02 {
+                                prev_asym + (raw_asym - prev_asym) * asym_alpha
+                            } else {
+                                0.0
+                            };
+                            ASYM_EMA_BITS.store(asym_kick.to_bits(), Ordering::Relaxed);
                             if cfg.road_gain > 0.02 {
                                 let bump_sum = (d_fl.abs() - 0.08).max(0.0) + (d_fr.abs() - 0.08).max(0.0);
                                 susp_bump_low =
@@ -2648,7 +2949,7 @@ fn worker() {
                             let dv_fwd = telem.raw_v_fwd - prev_raw_vfwd;
                             let dv_lat = telem.raw_v_lat - prev_raw_vlat;
                             let impact = (dv_fwd * dv_fwd + dv_lat * dv_lat).sqrt();
-                            if valid_raw_sample && cfg.road_gain > 0.02 && impact > 14.0 && (dv_fwd.abs() > 4.0 || dv_lat.abs() > 4.0) && speed > 6.0 {
+                            if !in_slowmo && valid_raw_sample && cfg.road_gain > 0.02 && impact > 14.0 && (dv_fwd.abs() > 4.0 || dv_lat.abs() > 4.0) && speed > 6.0 {
                                 let kick_dir = if dv_lat.abs() > 1.0 {
                                     -dv_lat.signum()
                                 } else if raw_steer != 0.0 {
@@ -2698,6 +2999,7 @@ fn worker() {
                             sat = ffb_smooth;
                             if speed <= 0.6 {
                                 SLIDE_EMA_BITS.store(0, Ordering::Relaxed);
+                                ASYM_EMA_BITS.store(0, Ordering::Relaxed);
                             }
                         }
 
@@ -2831,25 +3133,54 @@ fn worker() {
                             }
                         }
 
-                        // Flat-tire / burst / missing wheel pull & rhythmic rim thump
+                        // Flat-tire / burst / missing wheel pull & wheel-rotation ConstantForce rim clunk:
+                        // Integrates continuous tire rotation phase (`R = 0.325 m`, ~2.04 m circumference)
+                        // over `loop_dt` with a 2.2-rad left/right offset so dual blown tires wobble rather than cancel.
+                        static FLAT_PHASE_BITS: AtomicU32 = AtomicU32::new(0);
                         let mut flat_low = 0.0f32;
-                        if !telem.is_boat && speed > 1.2 {
+                        if !telem.is_boat && speed > 1.0 {
                             let fl_flat = telem.flat[0];
                             let fr_flat = telem.flat[1];
                             let rl_flat = telem.flat[2];
                             let rr_flat = telem.flat[3];
                             if fl_flat || fr_flat || rl_flat || rr_flat {
-                                let spd_f = (speed / 15.0).clamp(0.15, 1.0);
-                                let pull = (if fl_flat { -0.22 } else { 0.0 })
-                                    + (if fr_flat { 0.22 } else { 0.0 })
-                                    + (if rl_flat { -0.09 } else { 0.0 })
-                                    + (if rr_flat { 0.09 } else { 0.0 });
-                                sat += pull * spd_f;
-                                let phase = ((ffb_hist_tick as f32) * (0.08 + speed * 0.025)).sin();
-                                if phase > 0.45 {
-                                    flat_low = (0.34 * spd_f).clamp(0.10, 0.36);
-                                }
+                                const TAU: f32 = std::f32::consts::TAU;
+                                const PULSE_RAD: f32 = 0.32 * TAU;
+                                let omega = (speed / 0.325).clamp(1.8, 85.0);
+                                let prev_ph = f32::from_bits(FLAT_PHASE_BITS.load(Ordering::Relaxed));
+                                let ph_l = (prev_ph + omega * loop_dt).rem_euclid(TAU);
+                                FLAT_PHASE_BITS.store(ph_l.to_bits(), Ordering::Relaxed);
+                                let ph_r = (ph_l + 2.2).rem_euclid(TAU);
+
+                                let thump_of = |ph: f32| -> f32 {
+                                    if ph < PULSE_RAD {
+                                        0.5 * (1.0 - ((ph / PULSE_RAD) * TAU).cos())
+                                    } else {
+                                        0.0
+                                    }
+                                };
+                                let env_l = thump_of(ph_l);
+                                let env_r = thump_of(ph_r);
+                                let spd_f = (speed / 15.0).clamp(0.18, 1.0);
+
+                                let pull = (if fl_flat { -0.26 } else { 0.0 })
+                                    + (if fr_flat { 0.26 } else { 0.0 })
+                                    + (if rl_flat { -0.14 } else { 0.0 })
+                                    + (if rr_flat { 0.14 } else { 0.0 });
+                                let clunk_l = (if fl_flat { 0.20 } else { 0.0 })
+                                    + (if rl_flat { 0.11 } else { 0.0 });
+                                let clunk_r = (if fr_flat { 0.20 } else { 0.0 })
+                                    + (if rr_flat { 0.11 } else { 0.0 });
+
+                                sat += (pull - clunk_l * env_l + clunk_r * env_r) * spd_f;
+                                let rumble_env = (if fl_flat || rl_flat { env_l } else { 0.0 })
+                                    .max(if fr_flat || rr_flat { env_r } else { 0.0 });
+                                flat_low = (rumble_env * 0.42 * spd_f).clamp(0.0, 0.42);
+                            } else {
+                                FLAT_PHASE_BITS.store(0, Ordering::Relaxed);
                             }
+                        } else {
+                            FLAT_PHASE_BITS.store(0, Ordering::Relaxed);
                         }
 
                         (
@@ -2859,14 +3190,25 @@ fn worker() {
                             road_tex.clamp(0.0, 1.0),
                             road_period_us,
                         )
+                    } else if telem_hold {
+                        crash_kick *= 0.90;
+                        ffb_smooth *= 0.96;
+                        ((ffb_smooth + wall).clamp(-1.0, 1.0), 0.0, 0.0, 0.0, 30_000)
                     } else {
                         crash_kick = 0.0;
                         ffb_smooth = 0.0;
                         (wall.clamp(-1.0, 1.0), 0.0, 0.0, 0.0, 30_000)
                     };
 
-                    let veh_ffb_mul = if telem.valid && telem.model_hash != 0 {
-                        cfg.veh_ffb.get(&telem.model_hash).copied().unwrap_or(1.0)
+                    let active_model = if telem.valid && telem.model_hash != 0 {
+                        telem.model_hash
+                    } else if telem_hold {
+                        LAST_VALID_MODEL.load(Ordering::Relaxed)
+                    } else {
+                        0
+                    };
+                    let veh_ffb_mul = if active_model != 0 {
+                        cfg.veh_ffb.get(&active_model).copied().unwrap_or(1.0)
                     } else {
                         1.0
                     };
@@ -2908,7 +3250,7 @@ fn worker() {
                     };
                     let shaped_cf = safety_filter.apply(
                         cfg.ffb_safety,
-                        telem.valid && cfg.enabled && !menu::MENU_OPEN.load(Ordering::Relaxed),
+                        (telem.valid || telem_hold) && cfg.enabled && !menu::MENU_OPEN.load(Ordering::Relaxed),
                         raw_steer,
                         shaped_cf_raw,
                     );
@@ -2965,7 +3307,7 @@ fn worker() {
                     let prev_glat_i = f32::from_bits(PREV_GLAT_I.swap(cur_glat_i.to_bits(), Ordering::Relaxed));
                     let mut kick_now = f32::from_bits(IMPACT_KICK.load(Ordering::Relaxed)) * 0.85;
                     let d_glat = cur_glat_i - prev_glat_i;
-                    if cfg.road_gain > 0.02 && telem.valid && !telem.is_boat && d_glat.abs() > 0.85 && speed > 5.0 {
+                    if !in_slowmo && cfg.road_gain > 0.02 && telem.valid && !telem.is_boat && d_glat.abs() > 0.85 && speed > 5.0 {
                         let rg = cfg.road_gain.clamp(0.0, 1.0);
                         kick_now = (-d_glat * 0.35 * rg).clamp(-0.45, 0.45);
                     } else if cfg.road_gain <= 0.02 {
@@ -3013,7 +3355,7 @@ fn worker() {
             prev_raw_vlat = telem.raw_v_lat;
             prev_susp[0] = telem.susp_comp[0];
             prev_susp[1] = if front_count == 2 { telem.susp_comp[1] } else { telem.susp_comp[0] };
-        } else if !telem.valid {
+        } else if !telem.valid && !telem_hold {
             prev_vfwd = 0.0;
             prev_vlat = 0.0;
             prev_raw_vfwd = 0.0;
@@ -3048,7 +3390,7 @@ fn worker() {
             } else {
                 0.0
             };
-            let hb_sr = if hb_analog_raw > 0.20 && speed > 1.5 { 1.0 } else { 0.0 };
+            let hb_sr = if hb_analog_raw > 0.08 && speed > 1.5 { hb_analog_raw.clamp(0.0, 1.0) } else { 0.0 };
             let pkt = simhub::TelemetryPacket {
                 flags: sflags,
                 speed_ms: speed,

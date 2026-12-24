@@ -1,6 +1,6 @@
 //! Lightweight SDF anti-aliased 32-bit BGRA surface renderer for HUD & F8 Menu.
 //! Zero external dependencies; renders smooth rounded cards, gradients, glowing arcs & ticks
-//! directly into a `CreateDIBSection` bitmap, while keeping crisp ClearType GDI text on top.
+//! directly into a `CreateDIBSection` bitmap for crisp GDI ClearType cards.
 
 use std::ffi::c_void;
 
@@ -326,7 +326,7 @@ impl Canvas {
     ) {
         let l = ((cx - radius - border_w - 2.0).floor() as i32).max(0);
         let t = ((cy - radius - border_w - 2.0).floor() as i32).max(0);
-        let r = ((cx + radius + border_w + 2.0).ceil() as i32).min(self.w);
+        let r = ((cx + radius - border_w + 2.0 + border_w * 2.0).ceil() as i32).min(self.w);
         let b = ((cy + radius + border_w + 2.0).ceil() as i32).min(self.h);
         for y in t..b {
             let py = y as f32 + 0.5 - cy;

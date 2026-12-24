@@ -1,27 +1,29 @@
-//! Motorsport Digital Cluster HUD rendered with SDF anti-aliased `gfx::Canvas`.
-//! Features smooth radial tachometer arc, glowing shift strip, steering angle bar,
-//! modular pedal/FFB bars, 4-corner tire grip diagram, circular G-map & dynamic sizing.
+//! Motorsport Digital Cluster HUD (`gfx::Canvas`).
+//! Supports themed glass cards (Obsidian, Vice Neon, GT3 Pro) and Compact Pill mode.
 
-use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
+use std::ffi::c_void;
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicIsize, Ordering::Relaxed};
 use std::time::Duration;
 
 use windows::Win32::Foundation::{COLORREF, HINSTANCE, HWND, LPARAM, LRESULT, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::{
-    BeginPaint, CreateFontW, CreateRoundRectRgn, DeleteObject, EndPaint, HDC, InvalidateRect,
-    PAINTSTRUCT, SelectObject, SetBkMode, SetTextAlign, SetTextColor, SetWindowRgn, TA_CENTER,
-    TA_LEFT, TA_TOP, TRANSPARENT, TextOutW,
+    BeginPaint, CreateFontW, CreateRoundRectRgn, DeleteObject, EndPaint, HDC, HFONT,
+    InvalidateRect, PAINTSTRUCT, SelectObject, SetBkMode, SetTextAlign, SetTextColor, SetWindowRgn,
+    TA_CENTER, TA_LEFT, TA_TOP, TRANSPARENT, TextOutW,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::System::Threading::GetCurrentProcessId;
+use windows::Win32::UI::Input::KeyboardAndMouse::{ReleaseCapture, SetCapture};
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DispatchMessageW, GWL_EXSTYLE, GetClientRect,
-    GetSystemMetrics, GetWindowLongW, GetWindowRect, LWA_ALPHA, MSG, PM_REMOVE, PeekMessageW,
+    GetSystemMetrics, GetWindowLongW, GetWindowRect, GetWindowThreadProcessId, HWND_TOPMOST,
+    IDC_SIZEALL, IsWindow, IsWindowVisible, LWA_ALPHA, LoadCursorW, MSG, PM_REMOVE, PeekMessageW,
     PostQuitMessage, RegisterClassW, SM_CXSCREEN, SM_CYSCREEN, SW_HIDE, SW_SHOWNA,
     SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER,
     SetLayeredWindowAttributes, SetWindowLongW, SetWindowPos, ShowWindow, TranslateMessage,
     WM_DESTROY, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_PAINT, WNDCLASSW, WS_EX_LAYERED,
     WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
 };
-use windows::Win32::UI::Input::KeyboardAndMouse::{ReleaseCapture, SetCapture};
 use windows::core::PCWSTR;
 
 use crate::DRIVING_ACTIVE;
@@ -39,6 +41,21 @@ use crate::menu::{
     LIVE_VEH_CLASS, LIVE_VMAX_BITS, MENU_OPEN,
 };
 
+#[repr(C)]
+struct ClientPoint {
+    x: i32,
+    y: i32,
+}
+
+#[link(name = "user32")]
+unsafe extern "system" {
+    fn ClientToScreen(hwnd: *mut c_void, lp_point: *mut ClientPoint) -> i32;
+    fn EnumWindows(
+        lp_enum_func: unsafe extern "system" fn(*mut c_void, isize) -> i32,
+        lparam: isize,
+    ) -> i32;
+}
+
 // Palette in standard 0xRRGGBB hex
 const RGB_BG_TOP: u32 = 0x161920;
 const RGB_BG_BOT: u32 = 0x0B0D12;
@@ -52,15 +69,103 @@ const RGB_TRACK: u32 = 0x232833;
 const RGB_TXT: u32 = 0xF2F5F9;
 const RGB_MUTED: u32 = 0x8B94A4;
 const RGB_DIM: u32 = 0x5A6272;
-const RGB_ACCENT: u32 = 0xFF9F1C;   // motorsport amber
-const RGB_BLUE: u32 = 0x38BDF8;     // electric sky blue
-const RGB_CYAN: u32 = 0x22E5FF;     // shift flash cyan
-const RGB_GREEN: u32 = 0x2EE57D;    // emerald grip/gas
-const RGB_RED: u32 = 0xFF3B4E;      // crimson redline/brake
-const RGB_GOLD: u32 = 0xFACC15;     // clutch gold
+const RGB_ACCENT: u32 = 0xFF9F1C;
+const RGB_BLUE: u32 = 0x38BDF8;
+const RGB_CYAN: u32 = 0x22E5FF;
+const RGB_GREEN: u32 = 0x2EE57D;
+const RGB_RED: u32 = 0xFF3B4E;
+const RGB_GOLD: u32 = 0xFACC15;
+
+pub static HUD_HWND: AtomicIsize = AtomicIsize::new(0);
+static CACHED_GAME_HWND: AtomicIsize = AtomicIsize::new(0);
+
+static DRAGGING: AtomicBool = AtomicBool::new(false);
+static DRAG_OFF_X: AtomicI32 = AtomicI32::new(0);
+static DRAG_OFF_Y: AtomicI32 = AtomicI32::new(0);
 
 fn to_wide(s: &str) -> Vec<u16> {
     s.encode_utf16().chain(std::iter::once(0)).collect()
+}
+
+struct EnumGameCtx {
+    pid: u32,
+    best_hwnd: *mut c_void,
+    best_area: i64,
+}
+
+unsafe extern "system" fn enum_game_wnd_cb(raw_hwnd: *mut c_void, lparam: isize) -> i32 {
+    let ctx = unsafe { &mut *(lparam as *mut EnumGameCtx) };
+    let hwnd = HWND(raw_hwnd);
+    if !unsafe { IsWindowVisible(hwnd) }.as_bool() {
+        return 1;
+    }
+    let mut wnd_pid = 0u32;
+    unsafe { GetWindowThreadProcessId(hwnd, Some(&mut wnd_pid)) };
+    if wnd_pid != ctx.pid {
+        return 1;
+    }
+    // Skip our own topmost tool/layered overlay windows (HUD, F8 menu, cursor catcher, blink).
+    let ex = unsafe { GetWindowLongW(hwnd, GWL_EXSTYLE) } as u32;
+    if (ex & (WS_EX_TOOLWINDOW.0 | WS_EX_LAYERED.0)) != 0 {
+        return 1;
+    }
+    let mut rc = RECT::default();
+    if unsafe { GetClientRect(hwnd, &mut rc) }.is_ok() {
+        let cw = (rc.right - rc.left) as i64;
+        let ch = (rc.bottom - rc.top) as i64;
+        if cw >= 320 && ch >= 240 && cw * ch > ctx.best_area {
+            ctx.best_area = cw * ch;
+            ctx.best_hwnd = raw_hwnd;
+        }
+    }
+    1
+}
+
+/// Resolves the GTA/Vodka game window's live client rectangle in virtual-screen pixels `(left, top, width, height)`.
+/// Falls back cleanly to primary monitor bounds if the game window isn't found yet.
+fn game_viewport_rect(fallback_sw: i32, fallback_sh: i32) -> (i32, i32, i32, i32) {
+    let read_client_screen = |raw: *mut c_void| -> Option<(i32, i32, i32, i32)> {
+        if raw.is_null() {
+            return None;
+        }
+        let h = HWND(raw);
+        if !unsafe { IsWindow(Some(h)) }.as_bool() || !unsafe { IsWindowVisible(h) }.as_bool() {
+            return None;
+        }
+        let mut rc = RECT::default();
+        unsafe { GetClientRect(h, &mut rc).ok()? };
+        let cw = rc.right - rc.left;
+        let ch = rc.bottom - rc.top;
+        if cw < 320 || ch < 240 {
+            return None;
+        }
+        let mut pt = ClientPoint { x: 0, y: 0 };
+        if unsafe { ClientToScreen(raw, &mut pt) } == 0 {
+            return None;
+        }
+        Some((pt.x, pt.y, cw, ch))
+    };
+
+    let cached = CACHED_GAME_HWND.load(Relaxed) as *mut c_void;
+    if let Some(rect) = read_client_screen(cached) {
+        return rect;
+    }
+
+    let mut ctx = EnumGameCtx {
+        pid: unsafe { GetCurrentProcessId() },
+        best_hwnd: std::ptr::null_mut(),
+        best_area: 0,
+    };
+    unsafe {
+        let _ = EnumWindows(enum_game_wnd_cb, (&mut ctx as *mut EnumGameCtx) as isize);
+    }
+    if !ctx.best_hwnd.is_null() {
+        CACHED_GAME_HWND.store(ctx.best_hwnd as isize, Relaxed);
+        if let Some(rect) = read_client_screen(ctx.best_hwnd) {
+            return rect;
+        }
+    }
+    (0, 0, fallback_sw, fallback_sh)
 }
 
 #[derive(Clone, Copy)]
@@ -165,28 +270,27 @@ fn hud_scaled_dims(cfg: &Config) -> (i32, i32, i32, i32) {
     (bw, bh, ((bw as f32) * sc).round() as i32, ((bh as f32) * sc).round() as i32)
 }
 
-fn hud_origin(cfg: &Config, sw: i32, sh: i32, w: i32, h: i32) -> (i32, i32) {
-    if cfg.hud_custom_x >= 0 && cfg.hud_custom_y >= 0 {
-        return (
-            cfg.hud_custom_x.clamp(0, (sw - w).max(0)),
-            cfg.hud_custom_y.clamp(0, (sh - h).max(0)),
-        );
+fn hud_origin(cfg: &Config, vx: i32, vy: i32, vw: i32, vh: i32, w: i32, h: i32) -> (i32, i32) {
+    // Ignore legacy Holo nudge sentinel values (`10_000 ± 2_000`) if present in an older INI.
+    if cfg.hud_custom_x >= 0
+        && cfg.hud_custom_y >= 0
+        && !(8000..=12000).contains(&cfg.hud_custom_x)
+        && !(8000..=12000).contains(&cfg.hud_custom_y)
+    {
+        return (cfg.hud_custom_x, cfg.hud_custom_y);
     }
-    match cfg.hud_pos {
-        1 => (28, sh - h - 36),           // Bottom-Left
-        2 => (sw - w - 28, 28),           // Top-Right
+    let (lx, ly) = match cfg.hud_pos {
+        1 => (28, vh - h - 36),           // Bottom-Left
+        2 => (vw - w - 28, 28),           // Top-Right
         3 => (28, 28),                    // Top-Left
-        4 => ((sw - w) / 2, sh - h - 28), // Bottom-Center
-        5 => ((sw - w) / 2, 24),          // Top-Center
-        _ => (sw - w - 28, sh - h - 36),  // Bottom-Right
-    }
+        4 => ((vw - w) / 2, vh - h - 28), // Bottom-Center
+        5 => ((vw - w) / 2, 24),          // Top-Center
+        _ => (vw - w - 28, vh - h - 36),  // Bottom-Right
+    };
+    (vx + lx, vy + ly)
 }
 
-static DRAGGING: AtomicBool = AtomicBool::new(false);
-static DRAG_OFF_X: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(0);
-static DRAG_OFF_Y: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(0);
-
-fn make_font(face: &str, size: i32, weight: i32, italic: bool) -> windows::Win32::Graphics::Gdi::HFONT {
+fn make_font(face: &str, size: i32, weight: i32, italic: bool) -> HFONT {
     let name = to_wide(face);
     unsafe {
         CreateFontW(
@@ -218,9 +322,9 @@ fn draw_text(hdc: HDC, x: i32, y: i32, text: &str, rgb: u32) {
 
 fn draw_text_centered(hdc: HDC, cx: i32, y: i32, text: &str, rgb: u32) {
     unsafe {
-        SetTextAlign(hdc, TA_CENTER | TA_TOP);
+        let _ = SetTextAlign(hdc, TA_CENTER | TA_TOP);
         draw_text(hdc, cx, y, text, rgb);
-        SetTextAlign(hdc, TA_LEFT | TA_TOP);
+        let _ = SetTextAlign(hdc, TA_LEFT | TA_TOP);
     }
 }
 
@@ -240,12 +344,14 @@ unsafe extern "system" fn hud_wnd_proc(
     lparam: LPARAM,
 ) -> LRESULT {
     match msg {
+        0x0021 => LRESULT(3), // WM_MOUSEACTIVATE -> MA_NOACTIVATE (keep `catcher_hwnd` active!)
         WM_PAINT => {
             let mut ps = PAINTSTRUCT::default();
             let screen_hdc = unsafe { BeginPaint(hwnd, &mut ps) };
+            let cfg = get_config();
+
             let mut rc = RECT::default();
             let _ = unsafe { GetClientRect(hwnd, &mut rc) };
-            let cfg = get_config();
             let (w, h) = hud_dimensions(&cfg);
             let dst_w = rc.right.max(1);
             let dst_h = rc.bottom.max(1);
@@ -274,13 +380,13 @@ unsafe extern "system" fn hud_wnd_proc(
             };
 
             let stalled = is_stalled();
-         let eng_off = is_manually_off();
-         let grinding = is_grinding();
-         let cranking = is_cranking();
-         let shift_flash = rpm_frac >= 0.88
-             && !stalled
-             && !eng_off
-             && !grinding
+            let eng_off = is_manually_off();
+            let grinding = is_grinding();
+            let cranking = is_cranking();
+            let shift_flash = rpm_frac >= 0.88
+                && !stalled
+                && !eng_off
+                && !grinding
                 && ((std::time::SystemTime::now()
                     .duration_since(std::time::UNIX_EPOCH)
                     .map(|d| d.as_millis() / 80)
@@ -296,12 +402,31 @@ unsafe extern "system" fn hud_wnd_proc(
                 % 2
                 == 0;
             let sig = LIVE_SIGNAL_STATE.load(Relaxed);
+            let flat_corners = [
+                (LIVE_TIRE_STATES[0].load(Relaxed) == 4, "FL"),
+                (LIVE_TIRE_STATES[1].load(Relaxed) == 4, "FR"),
+                (LIVE_TIRE_STATES[2].load(Relaxed) == 4, "RL"),
+                (LIVE_TIRE_STATES[3].load(Relaxed) == 4, "RR"),
+            ];
+            let flat_cnt = flat_corners.iter().filter(|(f, _)| *f).count();
+            let flat_badge: Option<String> = if flat_cnt == 1 {
+                flat_corners.iter().find(|(f, _)| *f).map(|(_, tag)| format!("FLAT {tag}"))
+            } else if flat_cnt >= 2 {
+                Some(format!("FLAT x{flat_cnt}"))
+            } else {
+                None
+            };
 
-            // Compact Pill Mode (Theme 3): ultra-clean minimal floating cluster.
             if cfg.hud_theme == 3 {
                 cv.clear(th.bg_bot);
                 cv.round_rect_grad_v(0.5, 0.5, w as f32 - 0.5, h as f32 - 0.5, 16.0, th.bg_top, th.bg_bot, th.border, 1.2, 0.09);
-                let pod_c = if stalled || grinding { th.red } else if shift_flash { th.cyan } else { th.accent };
+                let pod_c = if stalled || grinding || (flat_badge.is_some() && blink_on) {
+                    th.red
+                } else if shift_flash {
+                    th.cyan
+                } else {
+                    th.accent
+                };
                 cv.glow_circle(34.0, 32.0, 26.0, pod_c, 0.25);
                 cv.circle(34.0, 32.0, 21.0, 0x0E1117, 0.96, pod_c, 1.8);
                 let segs = 12;
@@ -325,7 +450,10 @@ unsafe extern "system" fn hud_wnd_proc(
                 draw_text(hdc, 68, 10, &format!("{speed_val:3}"), th.txt);
                 unsafe { SelectObject(hdc, f_sm.into()) };
                 draw_text(hdc, 138, 18, unit, th.muted);
-                draw_text(hdc, 138, 34, &format!("{:.0} RPM", rpm), if shift_flash { th.cyan } else { th.accent });
+                match (&flat_badge, blink_on && !shift_flash) {
+                    (Some(fb), true) => draw_text(hdc, 138, 34, fb, th.red),
+                    _ => draw_text(hdc, 138, 34, &format!("{:.0} RPM", rpm), if shift_flash { th.cyan } else { th.accent }),
+                }
                 if blink_on {
                     if sig == 1 || sig == 3 { draw_text_centered(hdc, 206, 16, "\u{25C0}", th.green); }
                     if sig == 2 || sig == 3 { draw_text_centered(hdc, 222, 16, "\u{25B6}", th.green); }
@@ -341,7 +469,6 @@ unsafe extern "system" fn hud_wnd_proc(
                 return LRESULT(0);
             }
 
-            // Outer themed glass card with subtle top specular sheen
             cv.clear(th.bg_bot);
             cv.round_rect_grad_v(
                 0.5,
@@ -355,7 +482,6 @@ unsafe extern "system" fn hud_wnd_proc(
                 1.2,
                 0.08,
             );
-            // Subtle header strip
             cv.round_rect_grad_v(
                 2.0,
                 2.0,
@@ -371,7 +497,6 @@ unsafe extern "system" fn hud_wnd_proc(
             cv.fill_grad_v(2, 16, w - 2, 28, lerp_rgb(th.hdr_top, th.hdr_bot, 14.0 / 26.0), th.hdr_bot);
             cv.fill_grad_h(10, 27, w - 10, 28, th.bg_bot, th.accent, 0.35);
 
-            // Accent ambient glow behind the tachometer pod on high RPM / shift
             let tcx = 64.0f32;
             let tcy = 74.0f32;
             let pod_accent = if stalled || grinding {
@@ -386,12 +511,9 @@ unsafe extern "system" fn hud_wnd_proc(
             let glow_a = if shift_flash { 0.34 } else { 0.08 + rpm_frac * 0.14 };
             cv.glow_circle(tcx, tcy, 52.0, pod_accent, glow_a);
 
-            // Left Pod: Smooth SDF Circular Radial Tachometer + Gear Center
             if cfg.hud_tach {
                 cv.circle(tcx, tcy, 41.5, 0x0E1117, 0.90, th.border_soft, 1.0);
-                // Full track arc (240 deg sweep clockwise from 150 deg)
                 cv.ring_arc_grad(tcx, tcy, 34.5, 6.5, 150.0, 240.0, 1.0, 1.0, |_| RGB_TRACK);
-                // Active glowing RPM arc
                 if rpm_frac > 0.01 {
                     let active_fn = |t: f32| -> u32 {
                         if shift_flash { RGB_CYAN } else { rpm_ramp(t) }
@@ -399,7 +521,6 @@ unsafe extern "system" fn hud_wnd_proc(
                     cv.ring_arc_grad(tcx, tcy, 34.5, 9.5, 150.0, 240.0, rpm_frac, 0.18, active_fn);
                     cv.ring_arc_grad(tcx, tcy, 34.5, 6.5, 150.0, 240.0, rpm_frac, 1.0, active_fn);
                 }
-                // Subtle tick marks around outer perimeter
                 for i in 0..=8 {
                     let frac = i as f32 / 8.0;
                     let rad = (150.0 + frac * 240.0).to_radians();
@@ -416,7 +537,6 @@ unsafe extern "system" fn hud_wnd_proc(
                         0.85,
                     );
                 }
-                // Inner gear circle
                 cv.circle(tcx, tcy, 23.0, 0x12151C, 0.96, pod_accent, 1.8);
             } else {
                 cv.round_rect_grad_v(
@@ -424,7 +544,6 @@ unsafe extern "system" fn hud_wnd_proc(
                 );
             }
 
-            // Top bar pills
             cv.round_rect(10.0, 6.0, 60.0, 23.0, 6.0, th.track, 1.0, th.border, 1.0);
             if blink_on {
                 if sig == 1 || sig == 3 {
@@ -435,18 +554,21 @@ unsafe extern "system" fn hud_wnd_proc(
                 }
             }
             if cranking {
-             cv.round_rect(66.0, 6.0, 132.0, 23.0, 6.0, 0x2D2212, 1.0, RGB_ACCENT, 1.0);
-         } else if stalled || grinding {
-             cv.round_rect(66.0, 6.0, 132.0, 23.0, 6.0, 0x35141A, 1.0, RGB_RED, 1.0);
-         } else if eng_off {
-             cv.round_rect(66.0, 6.0, 132.0, 23.0, 6.0, th.track, 1.0, th.border, 1.0);
-         } else if CRUISE_ACTIVE.load(Relaxed) {
+                cv.round_rect(66.0, 6.0, 132.0, 23.0, 6.0, 0x2D2212, 1.0, RGB_ACCENT, 1.0);
+            } else if stalled || grinding {
+                cv.round_rect(66.0, 6.0, 132.0, 23.0, 6.0, 0x35141A, 1.0, RGB_RED, 1.0);
+            } else if eng_off {
+                cv.round_rect(66.0, 6.0, 132.0, 23.0, 6.0, th.track, 1.0, th.border, 1.0);
+            } else if flat_badge.is_some() {
+                let border_c = if blink_on { RGB_RED } else { th.border };
+                let fill_c = if blink_on { 0x35141A } else { 0x221015 };
+                cv.round_rect(66.0, 6.0, 132.0, 23.0, 6.0, fill_c, 1.0, border_c, 1.1);
+            } else if CRUISE_ACTIVE.load(Relaxed) {
                 cv.round_rect(66.0, 6.0, 122.0, 23.0, 6.0, 0x122E1E, 1.0, RGB_GREEN, 1.0);
             } else if cfg.speed_limiter_kmh >= 20.0 {
                 cv.round_rect(66.0, 6.0, 132.0, 23.0, 6.0, 0x2D2212, 1.0, RGB_ACCENT, 1.0);
             }
 
-            // Top-right steering capsule bar
             let steer_norm = f32::from_bits(LIVE_STEER_BITS.load(Relaxed)).clamp(-1.0, 1.0);
             let steer_deg = (steer_norm * cfg.lock_angle * 0.5).round() as i32;
             let bar_r = w as f32 - 12.0;
@@ -463,7 +585,6 @@ unsafe extern "system" fn hud_wnd_proc(
                 cv.fill_rect(mid_x.round() as i32, 9, mid_x.round() as i32 + 2, 20, RGB_TXT, 0.65);
             }
 
-            // Right Panel: Modular Telemetry Card
             let glat_raw = f32::from_bits(LIVE_G_LAT_BITS.load(Relaxed));
             let glon_raw = f32::from_bits(LIVE_G_LON_BITS.load(Relaxed));
             let show_telem = cfg.hud_telemetry
@@ -523,11 +644,10 @@ unsafe extern "system" fn hud_wnd_proc(
                             1 => th.green,
                             2 => th.accent,
                             3 | 4 => th.red,
-                            5 => th.blue, // cold tire
+                            5 => th.blue,
                             _ => 0x3A404D,
                         }
                     };
-                    // Chassis lines
                     cv.line_aa(cx + 8.0, 52.0, cx + 28.0, 52.0, 2.0, th.border, 1.0);
                     cv.line_aa(cx + 8.0, 82.0, cx + 28.0, 82.0, 2.0, th.border, 1.0);
                     cv.line_aa(cx + 18.0, 52.0, cx + 18.0, 82.0, 2.0, th.border, 1.0);
@@ -536,7 +656,6 @@ unsafe extern "system" fn hud_wnd_proc(
                         let st = LIVE_TIRE_STATES[ti].load(Relaxed);
                         let c = tire_col(st);
                         if st == 4 {
-                            // Burst / missing tire: flashing hollow red rim
                             if blink_on {
                                 cv.glow_circle(*tx + 4.5, *ty + 9.0, 12.0, th.red, 0.42);
                             }
@@ -596,7 +715,6 @@ unsafe extern "system" fn hud_wnd_proc(
                 }
             }
 
-            // Bottom Full-Width Glowing LED Shift Strip
             if cfg.hud_shift_strip {
                 let usable = (w - 24).max(80);
                 let segs = (usable / 17).clamp(8, 24);
@@ -620,7 +738,6 @@ unsafe extern "system" fn hud_wnd_proc(
                 }
             }
 
-            // Crisp ClearType Typography rendered on top of the AA surface
             let hdc = cv.hdc();
             let f_micro = make_font("Segoe UI", 12, 700, false);
             let f_small = make_font("Segoe UI", 14, 600, false);
@@ -640,13 +757,15 @@ unsafe extern "system" fn hud_wnd_proc(
 
             let lang = crate::i18n::Language::from_i32(cfg.language);
             if cranking {
-             draw_text_centered(hdc, 99, 8, crate::i18n::ui(lang, "CRANKING"), RGB_ACCENT);
-         } else if stalled {
-             draw_text_centered(hdc, 99, 8, crate::i18n::ui(lang, "STALLED"), RGB_RED);
-         } else if eng_off {
-             draw_text_centered(hdc, 99, 8, crate::i18n::ui(lang, "ENG_OFF"), RGB_MUTED);
-         } else if grinding {
+                draw_text_centered(hdc, 99, 8, crate::i18n::ui(lang, "CRANKING"), RGB_ACCENT);
+            } else if stalled {
+                draw_text_centered(hdc, 99, 8, crate::i18n::ui(lang, "STALLED"), RGB_RED);
+            } else if eng_off {
+                draw_text_centered(hdc, 99, 8, crate::i18n::ui(lang, "ENG_OFF"), RGB_MUTED);
+            } else if grinding {
                 draw_text_centered(hdc, 99, 8, crate::i18n::ui(lang, "GRIND"), RGB_RED);
+            } else if let Some(ref fb) = flat_badge {
+                draw_text_centered(hdc, 99, 8, fb, if blink_on { RGB_RED } else { RGB_TXT });
             } else if CRUISE_ACTIVE.load(Relaxed) {
                 draw_text_centered(hdc, 94, 8, crate::i18n::ui(lang, "CRUISE"), RGB_GREEN);
             } else if cfg.speed_limiter_kmh >= 20.0 {
@@ -675,7 +794,6 @@ unsafe extern "system" fn hud_wnd_proc(
                 if stalled || grinding { RGB_RED } else { RGB_TXT },
             );
 
-            // Speedometer readout
             unsafe { SelectObject(hdc, f_speed.into()) };
             draw_text(hdc, 116, 36, &format!("{speed_val:3}"), RGB_TXT);
 
@@ -683,21 +801,21 @@ unsafe extern "system" fn hud_wnd_proc(
             draw_text(hdc, 198, 60, unit, RGB_MUTED);
 
             let rpm_txt = if shift_flash {
-             format!("{}  {:.0}", crate::i18n::ui(lang, "SHIFT"), rpm)
-         } else if stalled {
-             crate::i18n::ui(lang, "CLUTCH_CRANK").to_owned()
-         } else if eng_off {
-             crate::i18n::ui(lang, "ENG_OFF").to_owned()
-         } else if grinding {
-             crate::i18n::ui(lang, "PRESS_CLUTCH").to_owned()
-         } else {
-             format!("{:.0} RPM", rpm)
-         };
-         let rpm_col = if stalled || grinding {
-             RGB_RED
-         } else if eng_off {
-             RGB_MUTED
-         } else if shift_flash {
+                format!("{}  {:.0}", crate::i18n::ui(lang, "SHIFT"), rpm)
+            } else if stalled {
+                crate::i18n::ui(lang, "CLUTCH_CRANK").to_owned()
+            } else if eng_off {
+                crate::i18n::ui(lang, "ENG_OFF").to_owned()
+            } else if grinding {
+                crate::i18n::ui(lang, "PRESS_CLUTCH").to_owned()
+            } else {
+                format!("{:.0} RPM", rpm)
+            };
+            let rpm_col = if stalled || grinding {
+                RGB_RED
+            } else if eng_off {
+                RGB_MUTED
+            } else if shift_flash {
                 RGB_CYAN
             } else if rpm_frac > 0.88 {
                 RGB_RED
@@ -766,7 +884,6 @@ unsafe extern "system" fn hud_wnd_proc(
                 }
             }
 
-            // TC / ABS / Zone live pills along bottom edge of header
             let tc_on = LIVE_TC_ACTIVE.load(Relaxed);
             let abs_on = LIVE_ABS_ACTIVE.load(Relaxed);
             if tc_on {
@@ -776,7 +893,6 @@ unsafe extern "system" fn hud_wnd_proc(
                 draw_text(hdc, 194, 8, "ABS", th.red);
             }
 
-            // Optional Session & Lifetime Stats strip
             if cfg.hud_stats {
                 let sy = h - 18;
                 let vmax_ms = f32::from_bits(LIVE_VMAX_BITS.load(Relaxed));
@@ -848,6 +964,7 @@ unsafe extern "system" fn hud_wnd_proc(
             LRESULT(0)
         }
         WM_DESTROY => {
+            HUD_HWND.store(0, Relaxed);
             unsafe { PostQuitMessage(0) };
             LRESULT(0)
         }
@@ -863,6 +980,7 @@ pub fn run_hud_thread(stop: &'static AtomicBool) {
     let wc = WNDCLASSW {
         lpfnWndProc: Some(hud_wnd_proc),
         hInstance: HINSTANCE(hinst.0),
+        hCursor: unsafe { LoadCursorW(None, IDC_SIZEALL) }.unwrap_or_default(),
         lpszClassName: PCWSTR(cls_name.as_ptr()),
         ..Default::default()
     };
@@ -870,13 +988,16 @@ pub fn run_hud_thread(stop: &'static AtomicBool) {
 
     let sw = unsafe { GetSystemMetrics(SM_CXSCREEN) }.max(800);
     let sh = unsafe { GetSystemMetrics(SM_CYSCREEN) }.max(600);
+    let (mut vx, mut vy, mut vw, mut vh) = game_viewport_rect(sw, sh);
+
     let init_cfg = get_config();
     let (_, _, mut cur_w, mut cur_h) = hud_scaled_dims(&init_cfg);
     let mut cur_pos = init_cfg.hud_pos;
+    let mut cur_theme = init_cfg.hud_theme;
     let mut cur_cx = init_cfg.hud_custom_x;
     let mut cur_cy = init_cfg.hud_custom_y;
-    let mut cur_alpha = (init_cfg.hud_alpha.clamp(0.40, 1.0) * 255.0).round() as u8;
-    let (init_x, init_y) = hud_origin(&init_cfg, sw, sh, cur_w, cur_h);
+    let mut cur_alpha = ((init_cfg.hud_alpha.clamp(0.40, 1.0) * 255.0).round() as i32).clamp(0, 255) as u8;
+    let (init_x, init_y) = hud_origin(&init_cfg, vx, vy, vw, vh, cur_w, cur_h);
     let title = to_wide("WheelFFB HUD");
     let Ok(hwnd) = (unsafe {
         CreateWindowExW(
@@ -896,6 +1017,7 @@ pub fn run_hud_thread(stop: &'static AtomicBool) {
     }) else {
         return;
     };
+    HUD_HWND.store(hwnd.0 as isize, Relaxed);
     unsafe {
         let rgn = CreateRoundRectRgn(0, 0, cur_w + 1, cur_h + 1, 28, 28);
         let _ = SetWindowRgn(hwnd, Some(rgn), true);
@@ -904,13 +1026,26 @@ pub fn run_hud_thread(stop: &'static AtomicBool) {
 
     let mut visible = false;
     let mut was_draggable = false;
+    let mut last_vp_check = std::time::Instant::now();
+
     while !stop.load(Relaxed) {
         let cfg = get_config();
+        let prev_vp = (vx, vy, vw, vh);
+        if last_vp_check.elapsed() >= Duration::from_millis(250) {
+            last_vp_check = std::time::Instant::now();
+            (vx, vy, vw, vh) = game_viewport_rect(sw, sh);
+        }
+        let vp_changed = (vx, vy, vw, vh) != prev_vp;
+
         let (_, _, want_w, want_h) = hud_scaled_dims(&cfg);
-        let want_alpha = (cfg.hud_alpha.clamp(0.40, 1.0) * 255.0).round() as u8;
+        let want_alpha = ((cfg.hud_alpha.clamp(0.40, 1.0) * 255.0).round() as i32).clamp(0, 255) as u8;
         let menu_now = MENU_OPEN.load(Relaxed);
+
         if menu_now != was_draggable {
             was_draggable = menu_now;
+            if !menu_now && DRAGGING.swap(false, Relaxed) {
+                unsafe { let _ = ReleaseCapture(); }
+            }
             unsafe {
                 let ex = GetWindowLongW(hwnd, GWL_EXSTYLE) as u32;
                 let new_ex = if menu_now {
@@ -919,17 +1054,32 @@ pub fn run_hud_thread(stop: &'static AtomicBool) {
                     ex | WS_EX_TRANSPARENT.0
                 };
                 let _ = SetWindowLongW(hwnd, GWL_EXSTYLE, new_ex as i32);
-                let _ = SetWindowPos(hwnd, None, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED);
+                let z_after = if menu_now { Some(HWND_TOPMOST) } else { None };
+                let z_flags = if menu_now {
+                    SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_FRAMECHANGED
+                } else {
+                    SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED
+                };
+                let _ = SetWindowPos(hwnd, z_after, 0, 0, 0, 0, z_flags);
             }
         }
-        if want_w != cur_w || want_h != cur_h || cfg.hud_pos != cur_pos || cfg.hud_custom_x != cur_cx || cfg.hud_custom_y != cur_cy {
+
+        if vp_changed
+            || want_w != cur_w
+            || want_h != cur_h
+            || cfg.hud_pos != cur_pos
+            || cfg.hud_theme != cur_theme
+            || cfg.hud_custom_x != cur_cx
+            || cfg.hud_custom_y != cur_cy
+        {
             cur_w = want_w;
             cur_h = want_h;
             cur_pos = cfg.hud_pos;
+            cur_theme = cfg.hud_theme;
             cur_cx = cfg.hud_custom_x;
             cur_cy = cfg.hud_custom_y;
             if !DRAGGING.load(Relaxed) {
-                let (nx, ny) = hud_origin(&cfg, sw, sh, cur_w, cur_h);
+                let (nx, ny) = hud_origin(&cfg, vx, vy, vw, vh, cur_w, cur_h);
                 unsafe {
                     let _ = SetWindowPos(
                         hwnd,
@@ -945,6 +1095,7 @@ pub fn run_hud_thread(stop: &'static AtomicBool) {
                 }
             }
         }
+
         if want_alpha != cur_alpha {
             cur_alpha = want_alpha;
             unsafe {
@@ -956,8 +1107,20 @@ pub fn run_hud_thread(stop: &'static AtomicBool) {
         if should_show != visible {
             visible = should_show;
             let _ = unsafe { ShowWindow(hwnd, if visible { SW_SHOWNA } else { SW_HIDE }) };
-        }
-        if visible {
+            if visible && menu_now {
+                unsafe {
+                    let _ = SetWindowPos(
+                        hwnd,
+                        Some(HWND_TOPMOST),
+                        0,
+                        0,
+                        0,
+                        0,
+                        SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+                    );
+                }
+            }
+        } else if visible {
             let _ = unsafe { InvalidateRect(Some(hwnd), None, false) };
         }
 
